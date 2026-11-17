@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+set -e -o pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+categories=${CATEGORIES:-"Food Daily_Necessities Electronics"}
+cd /home/ucar/gazebo_ws
+t=/home/ucar/gazebo_evidence/electronics-tools
+label=${1:?layout label required}
+ros_port=${2:?ROS port required}
+layout=${3:-random}
+r=$(mktemp -d /home/ucar/gazebo_evidence/parking-resume-20261116/${label}.XXXXXX)
+echo "$r" >"/home/ucar/gazebo_evidence/parking-resume-20261116/${label}.path"
+prev=/home/ucar/gazebo_evidence/ppocr-electronics-retest.cJw0jV
+cp "$prev/protected-files.sha256" "$r/protected-files.sha256"
+finish_hashes() {
+ local rc=$?
+ sha256sum -c "$r/protected-files.sha256" >"$r/protected-post-check.txt" 2>&1 || rc=90
+ awk '{print $2}' "$r/protected-files.sha256" | xargs sha256sum >"$r/protected-post.sha256"
+ return "$rc"
+}
+trap finish_hashes EXIT
+sha256sum -c "$prev/protected-files.sha256" >"$r/protected-pre-check.txt"
+awk '{print $2}' "$r/protected-files.sha256" | xargs sha256sum >"$r/protected-pre.sha256"
+cp "$prev/capture.py" "$prev/protected-files.sha256" "$r/"
+sha256sum src/sim_collab/scripts/nav_scan.py src/sim_collab/src/collab_local_planner.cpp src/sim_collab/src/sim_collab_node.cpp src/sim_collab/launch/nav_scene.launch > "$r/implementation.sha256"
+for cat in $categories; do
+ mkdir "$r/$cat"
+ case "$cat" in
+ Food) word=食品; model=cube_0; dx='p.x - 1.0, p.y + 2.98'; wav=/home/ucar/gazebo_evidence/ppocr-food.S6g0SX/food.wav;;
+ Daily_Necessities) word=日用品; model=cube_1; dx='p.x - 1.0, p.y + 1.5'; wav=$(find /home/ucar/gazebo_evidence/ppocr-daily.E4MyjP -maxdepth 1 -name '*.wav' -print -quit);;
+ Electronics) word=电子产品; model=cube_2; dx='p.x - 2.55, p.y + 2.22'; wav="$t/electronics.wav";;
+ esac
+ ocr_word=$word
+ if [[ "$cat" == Daily_Necessities ]]; then ocr_word=日用; fi
+ cp "$wav" "$r/$cat/command.wav"
+ ln -s ../contacts.log "$r/$cat/contacts.log"
+ sed -e "s/Electronics/$cat/g" -e "s/电子产品/$word/g" -e "s/and '$word' in s/and '$ocr_word' in s/" -e "s/cube_2/$model/g" -e "s/p.x - 2.55, p.y + 2.22/$dx/" "$script_dir/audit.py" >"$r/$cat/audit.py"
+ sed -e 's/electronics.wav/command.wav/' -e 's/lock = probe_dir/lock = Path(__file__).parent/' -e "s/Electronics/$cat/g" "$t/replay_once.py" >"$r/$cat/replay.py"
+done
+"$t/start-private-audio.sh" "$r"
+mkdir "$r/ros"
+source "$r/audio.env"
+export DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority ROS_MASTER_URI=http://127.0.0.1:${ros_port} GAZEBO_MASTER_URI=http://127.0.0.1:$((ros_port+1)) ROS_LOG_DIR="$r/ros" PYTHONDONTWRITEBYTECODE=1
+source /opt/ros/noetic/setup.bash
+source devel/setup.bash
+setsid roslaunch sim_collab voice_debug.launch gui:=false rviz:=false asr_backend:=vosk mic_device:=pulse:voice_input.monitor </dev/null >"$r/launch.log" 2>&1 &
+echo "$!" >"$r/launch.pid"
+for i in {1..60}; do
+ if rg -q '锥桶: 10/10' "$r/launch.log" && rg -q 'Pickup vision ready: backend=ocr' "$r"/ros/latest/rosout.log 2>/dev/null; then break; fi
+ sleep 1
+done
+if [[ "$layout" == one ]]; then
+ python3 /home/ucar/gazebo_evidence/parking-resume-20261116/parking-layout-one.py --run-dir "$r" | tee "$r/layout-fixture.log"
+elif [[ "$layout" == recorded:* ]]; then
+ python3 /home/ucar/gazebo_evidence/parking-resume-20261116/parking-layout-one.py --run-dir "$r" --layout-json "${layout#recorded:}" | tee "$r/layout-fixture.log"
+fi
+python3 /home/ucar/gazebo_evidence/parking-resume-20261116/record-layout.py "$r"
+setsid python3 -u /home/ucar/gazebo_evidence/parking-resume-20261116/parking-capture.py --dir "$r/parking-capture" --seconds 3600 </dev/null >"$r/parking-capture.log" 2>&1 &
+echo "$!" >"$r/parking-capture.pid"
+setsid "$t/contacts" </dev/null >"$r/contacts.log" 2>&1 &
+echo "$!" >"$r/contacts.pid"
+setsid python3 -u "$r/capture.py" "$r" </dev/null >"$r/capture.log" 2>&1 &
+echo "$!" >"$r/capture.pid"
+setsid python3 -u /home/ucar/gazebo_evidence/parking-resume-20261116/scan-audit.py "$r" </dev/null >"$r/scan-audit.log" 2>&1 &
+echo "$!" >"$r/scan-audit.pid"
+setsid python3 -u "$script_dir/velocity-probe.py" "$r" </dev/null >"$r/velocity-probe.log" 2>&1 &
+echo "$!" >"$r/velocity-probe.pid"
+for i in {1..20}; do
+ if rg -q '^coverage' "$r/contacts.log" && rg -q 'vosk 已启动' "$r"/ros/latest/voice_dispatch-*.log; then break; fi
+ sleep 1
+done
+rg -q '^coverage' "$r/contacts.log"
+rg -q 'Pickup vision ready: backend=ocr' "$r"/ros/latest/rosout.log
+for cat in $categories; do
+ task="$r/$cat"
+ python3 -u "$task/audit.py" "$task" >"$task/audit.log" 2>&1 &
+ audit=$!
+ for i in {1..18}; do
+  if [[ -f "$task/armed" ]]; then break; fi
+  sleep 1
+ done
+ test -f "$task/armed"
+ python3 "$task/replay.py" | tee "$task/replay.log"
+ wait "$audit"
+ python3 - "$task/result.json" "$cat" <<'PY'
+import sys,json
+j=json.load(open(sys.argv[1])); cat=sys.argv[2]
+assert j['ready']==[cat] and j['end'], (j['ready'],j['end'])
+print(cat,j['done'], j['task_sim_s'],j['task_wall_s'],flush=True)
+assert j['done']==['OK|'+cat+'|'+{'Food':'食品区','Daily_Necessities':'日用品区','Electronics':'电子产品区'}[cat]], j['done']
+assert j['contact_coverage']['covers_task'] and not j['contact_coverage']['robot_wall_or_cone_contacts'], j['contact_coverage']
+assert j['settled']['verified'] and j['settled']['samples'][-1]['distance']<=.25, j['settled']
+assert j['ocr']['t']<j['warehouse_nav']['t']
+PY
+done
+
+sha256sum -c "$r/protected-files.sha256"
+printf "Requested voice orders passed: %s\n" "$r"

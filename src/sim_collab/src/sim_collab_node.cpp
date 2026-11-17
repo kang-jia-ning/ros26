@@ -37,6 +37,7 @@
 #include <atomic>
 #include <cmath>
 #include <fstream>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -110,6 +111,11 @@ class SimCollab {
     announce_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/announce", 5);
     status_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/status", 5);
 
+    cmd_sub_ = nh_.subscribe<geometry_msgs::Twist>("/cmd_vel", 100,
+        [this](const geometry_msgs::Twist::ConstPtr&) {
+          std::lock_guard<std::mutex> lock(mtx_);
+          last_cmd_stamp_ = ros::Time::now();
+        });
     scan_sub_ = nh_.subscribe("/scan", 1, &SimCollab::scanCallback, this);
     costmap_sub_ = nh_.subscribe("/move_base/local_costmap/costmap", 1,
                                  &SimCollab::costmapCallback, this);
@@ -679,7 +685,7 @@ class SimCollab {
   /// 到点后 yaw 可能仍差 <0.30 rad（nav 配置的容差），
   /// 取货由 TCP 闭环对位吸收，泊库由 rotateTo 尽力对齐。
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
-                  double timeout = 420.0) {
+                  double timeout = 420.0, bool watch_entrance = false) {
     if (!use_move_base_ || !move_base_client_.waitForServer(ros::Duration(5.0))) {
       status(label + ": move_base unavailable");
       return false;
@@ -699,7 +705,64 @@ class SimCollab {
     }
     move_base_client_.sendGoal(goal);
     // 开阔路线全程约 2 分钟（限速 0.22 m/s + 转向），给足裕量
-    const bool done = move_base_client_.waitForResult(ros::Duration(timeout));
+    bool done = false;
+    entrance_stalled_ = false;
+    if (!watch_entrance) {
+      done = move_base_client_.waitForResult(ros::Duration(timeout));
+    } else {
+      // move_base can abort after 5 s. Keep this entrance request supervised
+      // across those aborts so the measured 15 s stall window can complete.
+      // A zero Twist is still a published command; silence resets the window.
+      struct Sample { ros::Time time; double x, y; };
+      std::deque<Sample> window;
+      const auto deadline = ros::Time::now() + ros::Duration(timeout);
+      ros::Time resend_after;
+      ros::Rate rate(10.0);
+      while (ros::ok() && ros::Time::now() < deadline) {
+        const auto now = ros::Time::now();
+        const auto state = move_base_client_.getState();
+        if (state == actionlib::SimpleClientGoalState::SUCCEEDED) { done = true; break; }
+        const Pose6 base = poseOf(robot_);
+        ros::Time last_cmd;
+        { std::lock_guard<std::mutex> lock(mtx_); last_cmd = last_cmd_stamp_; }
+        const bool at_entrance = base.ok && base.x >= -1.8 && base.x <= 0.55 &&
+                                  base.y >= -2.75 && base.y <= -1.30 &&
+                                  std::hypot(base.x - tx, base.y - ty) > 0.12;
+        if (!at_entrance || last_cmd.isZero() || (now - last_cmd).toSec() > 0.5) {
+          window.clear();
+        } else {
+          window.push_back({now, base.x, base.y});
+          // Maintain a conservative position diameter below 5 cm, including
+          // oscillations that a start/end displacement alone would miss.
+          while (!window.empty()) {
+            double xmin = base.x, xmax = base.x, ymin = base.y, ymax = base.y;
+            for (const auto& sample : window) {
+              xmin = std::min(xmin, sample.x); xmax = std::max(xmax, sample.x);
+              ymin = std::min(ymin, sample.y); ymax = std::max(ymax, sample.y);
+            }
+            if (std::hypot(xmax-xmin, ymax-ymin) < 0.05) break;
+            window.pop_front();
+          }
+          if (!window.empty() && (now - window.front().time).toSec() >= 15.0) {
+            entrance_stalled_ = true;
+            status(label + ": STALLED 15s position diameter <0.05m with live cmd_vel");
+            move_base_client_.cancelGoal();
+            move_base_client_.waitForResult(ros::Duration(2.0));
+            stopBase();
+            return false;
+          }
+        }
+        if (state.isDone()) {
+          if (!at_entrance) { done = true; break; }
+          if (now >= resend_after) {
+            goal.target_pose.header.stamp = now;
+            move_base_client_.sendGoal(goal);
+            resend_after = now + ros::Duration(0.25);
+          }
+        }
+        rate.sleep();
+      }
+    }
     if (!done || move_base_client_.getState() != actionlib::SimpleClientGoalState::SUCCEEDED) {
       std::ostringstream ss2;
       ss2 << label << ": move_base " << move_base_client_.getState().toString();
@@ -1083,12 +1146,16 @@ class SimCollab {
     const double bearings[] = {-1.57, -2.05, 0.0, 1.57, 2.05, PI};
     using Station = std::pair<double, double>;
     std::vector<Station> visited;
+    int retries = 0;
+    std::string candidate = "initial";
+    bool recovery_exhausted = false;
     const auto observe = [&](const Station& station) {
+      entrance_stalled_ = false;
       visited.push_back(station);
       const double x = station.first, y = station.second;
       if (!canPlanTo(x, y, bearings[0])) return false;
       for (double yaw : bearings) {
-        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0)) {
+        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
           const Pose6 stopped = poseOf(robot_);
@@ -1098,9 +1165,56 @@ class SimCollab {
       }
       return false;
     };
+    const auto observe_with_recovery = [&](Station station) {
+      if (observe(station)) return true;
+      while (entrance_stalled_ && retries < 2 && ros::ok()) {
+        ++retries;
+        candidate = retries == 1 ? "inner-upstream" : "outer-upstream";
+        std::ostringstream info;
+        info << "warehouse entrance: retry " << retries << "/2 candidate " << candidate
+             << " after stalled viewpoint (" << station.first << ", " << station.second << ")";
+        status(info.str());
+        if (!reverseWarehouseEntrance(retries, candidate)) {
+          recovery_exhausted = true;
+          status(info.str() + ": reverse blocked; safety stop");
+          return false;
+        }
+        // Change the approach topology before resending an OCR viewpoint.
+        // These are aisle waypoints, independent of item/sign/object poses.
+        const std::vector<Station> upstream = retries == 1 ?
+            std::vector<Station>{{-0.65, -1.70}, {-0.62, -2.40}} :
+            std::vector<Station>{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
+        bool arrived = true;
+        for (size_t i = 0; i < upstream.size(); ++i) {
+          const auto& point = upstream[i];
+          const double yaw = i + 1 == upstream.size() ? 0.0 : -PI/2;
+          const std::string label = "warehouse entrance retry " + std::to_string(retries) +
+              "/2 candidate " + candidate + " upstream " + std::to_string(i+1);
+          entrance_stalled_ = false;
+          if (!canPlanTo(point.first, point.second, yaw) ||
+              !moveBaseTo(point.first, point.second, yaw, label, 60.0, true)) {
+            status(label + ": failed");
+            arrived = false;
+            break;
+          }
+        }
+        if (arrived) {
+          station = retries == 1 ? Station{0.60, -2.15} : Station{1.15, -2.65};
+          if (observe(station)) return true;
+        }
+        if (!entrance_stalled_) break;
+      }
+      if (entrance_stalled_ || (retries && retries >= 2)) {
+        recovery_exhausted = true;
+        status("warehouse entrance: exhausted retry " + std::to_string(retries) +
+               "/2 candidate " + candidate);
+      }
+      return false;
+    };
     const Station initial[] = {{1.02, -1.91}, {0.60, -2.15}, {1.15, -2.65}};
     for (const auto& station : initial) {
-      if (observe(station)) return true;
+      if (observe_with_recovery(station)) return true;
+      if (recovery_exhausted) return false;
     }
 
     // When the usual views are blocked or occluded, search physically distinct
@@ -1124,7 +1238,8 @@ class SimCollab {
         }
       }
       if (!std::isfinite(best_distance)) break;
-      if (observe(best)) return true;
+      if (observe_with_recovery(best)) return true;
+      if (recovery_exhausted) return false;
     }
     status("warehouse OCR: requested sign was not confirmed");
     return false;
@@ -1268,6 +1383,53 @@ class SimCollab {
       }
     }
     return true;
+  }
+
+  bool reverseWarehouseEntrance(int attempt, const std::string& candidate) {
+    move_base_client_.cancelAllGoals();
+    move_base_client_.waitForResult(ros::Duration(2.0));
+    if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
+    const Pose6 start = poseOf(robot_);
+    geometry_msgs::Point tcp;
+    if (!start.ok || !linkPose(robot_ + "::tcp_link", tcp)) return false;
+    const double dx = -0.40 * std::cos(start.yaw), dy = -0.40 * std::sin(start.yaw);
+    std::string reason;
+    const std::string label = "warehouse entrance: retry " + std::to_string(attempt) +
+                              "/2 candidate " + candidate;
+    if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+      status(label + ": reverse 0.4m blocked by " + reason);
+      return false;
+    }
+    status(label + ": reversing 0.4m with full base/TCP sweep checks");
+    const auto deadline = ros::Time::now() + ros::Duration(15.0);
+    ros::Rate rate(10.0);
+    while (ros::ok() && ros::Time::now() < deadline) {
+      const Pose6 base = poseOf(robot_);
+      if (!base.ok || !linkPose(robot_ + "::tcp_link", tcp) ||
+          std::abs(wrapAngle(base.yaw - start.yaw)) > 0.08) break;
+      const double ex = start.x + dx - base.x, ey = start.y + dy - base.y;
+      if (std::hypot(ex, ey) < 0.006) {
+        if (!waitForStoppedBase()) return false;
+        const Pose6 end = poseOf(robot_);
+        status(label + ": reverse complete measured " +
+               std::to_string(std::hypot(end.x-start.x, end.y-start.y)) + "m");
+        return end.ok;
+      }
+      if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
+        stopBase();
+        status(label + ": reverse stopped by " + reason);
+        return false;
+      }
+      geometry_msgs::Twist cmd;
+      const double c = std::cos(base.yaw), sn = std::sin(base.yaw);
+      cmd.linear.x = clampv(1.2 * (c*ex + sn*ey), -0.06, 0.0);
+      cmd.linear.y = clampv(1.2 * (-sn*ex + c*ey), -0.015, 0.015);
+      cmd_pub_.publish(cmd);
+      rate.sleep();
+    }
+    stopBase();
+    status(label + ": reverse deadline or invalid pose");
+    return false;
   }
 
   struct WarehouseDeparture {
@@ -1980,13 +2142,15 @@ class SimCollab {
   ros::NodeHandle nh_;
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
-  ros::Subscriber scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
+  ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
   ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;
 
   std::mutex mtx_;
+  ros::Time last_cmd_stamp_;
+  bool entrance_stalled_ = false;
   sensor_msgs::LaserScan::ConstPtr scan_;
   nav_msgs::OccupancyGrid::ConstPtr costmap_, walls_;
   std::atomic<bool> grasp_ready_{false};
