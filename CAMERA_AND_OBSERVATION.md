@@ -6,7 +6,7 @@
 
 **腕部 OCR 不采用，本轮结案。** v22 的 4 次实际 RGB-D 查询，0 次确认，根因未定位；腕部 OCR 不再参与位置、标签、抓取、任务成功/失败的任何判定，也不再是验收项。协同节点仅查询底盘相机 OCR；默认 launch 不再启动腕部 OCR 节点，也不再为 OCR 展开/收回腕部观察姿态。没有新增腕部识别算法。
 
-RViz 保留机械臂原始 RGB `/camera/rgb/image_raw`，并显示原始深度 `/depth_camera/depth/image_raw`，供人观察。底盘取货与仓库相机 OCR 是任务视觉判据。深度面板配置已加入；实际 GUI 显示效果在未启动 RViz 前标为未验证。
+RViz 保留机械臂原始 RGB `/camera/rgb/image_raw`，并显示原始深度 `/depth_camera/depth/image_raw`，供人观察。底盘取货与仓库相机 OCR 是任务视觉判据。深度面板配置已加入；本轮验收使用rviz:=false，因此新增深度面板实际GUI显示效果未验证。
 
 原始失败现场留档：`/home/ucar/gazebo_evidence/parking-resume-20261116/camera-v22-food.HYA3CX/wrist-ocr-incident.json`。原始图像与查询记录继续保留，不以整局成功替代腕部识别确认。
 
