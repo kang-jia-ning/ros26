@@ -305,7 +305,7 @@ try:
                 (out / 'armed').write_text('ROS subscriptions connected\n')
                 print('MONITOR_READY', flush=True)
             if clock >= last_trace_time + 1 and last_odom is not None:
-                print(json.dumps({'t': clock, 'stage': stage, 'odom': last_odom, 'cmd_vel': last_cmd,
+                print(json.dumps({'t': clock, 'wall': time.monotonic(), 'stage': stage, 'odom': last_odom, 'cmd_vel': last_cmd,
                                   'scan_front_left_back_right': last_scan, 'goal_xy': last_goal,
                                   'goal_dist': math.hypot(last_odom[1] - last_goal[0], last_odom[2] - last_goal[1]) if last_goal else None,
                                   'local_costmap_age': clock - last_grid_stamp if last_grid_stamp is not None else None}), file=trace)

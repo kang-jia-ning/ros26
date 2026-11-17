@@ -11,17 +11,52 @@ r=$(mktemp -d /home/ucar/gazebo_evidence/parking-resume-20261116/${label}.XXXXXX
 echo "$r" >"/home/ucar/gazebo_evidence/parking-resume-20261116/${label}.path"
 prev=/home/ucar/gazebo_evidence/ppocr-electronics-retest.cJw0jV
 cp "$prev/protected-files.sha256" "$r/protected-files.sha256"
+# Preserve the established baseline, then extend protection to every voice
+# implementation and the actual navigation image used by this workspace.
+python3 - "$r/protected-files.sha256" <<'PY'
+import hashlib,sys
+from pathlib import Path
+p=Path(sys.argv[1]); lines=p.read_text().splitlines()
+known={line.split(maxsplit=1)[1].lstrip('*') for line in lines}
+extra=sorted(Path('src').rglob('voice_*.py'))+[Path('src/sim_collab/maps/scene.pgm')]
+for path in extra:
+    name=str(path.resolve())
+    if name not in known:
+        lines.append(hashlib.sha256(path.read_bytes()).hexdigest()+'  '+name)
+p.write_text('\n'.join(lines)+'\n')
+PY
 finish_hashes() {
  local rc=$?
+ trap - EXIT
+ python3 "$script_dir/finalize-run.py" "$r" >"$r/process-finalize.log" 2>&1 || rc=91
  sha256sum -c "$r/protected-files.sha256" >"$r/protected-post-check.txt" 2>&1 || rc=90
  awk '{print $2}' "$r/protected-files.sha256" | xargs sha256sum >"$r/protected-post.sha256"
- return "$rc"
+ printf '%s\n' "$rc" >"$r/run-exit-code.txt"
+ exit "$rc"
 }
 trap finish_hashes EXIT
-sha256sum -c "$prev/protected-files.sha256" >"$r/protected-pre-check.txt"
+sha256sum -c "$r/protected-files.sha256" >"$r/protected-pre-check.txt"
 awk '{print $2}' "$r/protected-files.sha256" | xargs sha256sum >"$r/protected-pre.sha256"
-cp "$prev/capture.py" "$prev/protected-files.sha256" "$r/"
+cp "$prev/capture.py" "$r/"
 sha256sum src/sim_collab/scripts/nav_scan.py src/sim_collab/src/collab_local_planner.cpp src/sim_collab/src/sim_collab_node.cpp src/sim_collab/launch/nav_scene.launch > "$r/implementation.sha256"
+python3 - "$r/model-category-evidence.json" <<'PY'
+import hashlib,json,sys
+from pathlib import Path
+records=[]
+for i,category in enumerate(('Food','Daily_Necessities','Electronics')):
+    p=Path('src/car3/models/cube')/('model_'+str(i)+'.sdf')
+    text=p.read_text()
+    obj=p.parent/'meshes'/('cube_'+str(i)+'.obj')
+    mtl=obj.with_suffix('.mtl')
+    material=mtl.read_text()
+    texture=next(line.split(maxsplit=1)[1] for line in material.splitlines() if line.startswith('map_Kd '))
+    assert obj.name in text and mtl.name in obj.read_text() and texture==category+'.png'
+    records.append({'model':'cube_'+str(i),'category':category,'sdf':str(p.resolve()),
+                    'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'sdf_text':text,
+                    'obj':str(obj.resolve()),'material':str(mtl.resolve()),'material_text':material,
+                    'texture':str((mtl.parent/texture).resolve())})
+Path(sys.argv[1]).write_text(json.dumps(records,ensure_ascii=False,indent=2)+'\n')
+PY
 for cat in $categories; do
  mkdir "$r/$cat"
  case "$cat" in
@@ -74,6 +109,7 @@ for cat in $categories; do
  task="$r/$cat"
  python3 -u "$task/audit.py" "$task" >"$task/audit.log" 2>&1 &
  audit=$!
+ echo "$audit" >"$task/audit.pid"
  for i in {1..18}; do
   if [[ -f "$task/armed" ]]; then break; fi
   sleep 1
@@ -81,12 +117,14 @@ for cat in $categories; do
  test -f "$task/armed"
  python3 "$task/replay.py" | tee "$task/replay.log"
  wait "$audit"
+ python3 "$script_dir/timing.py" "$task" >"$task/timing.log"
  python3 - "$task/result.json" "$cat" <<'PY'
 import sys,json
 j=json.load(open(sys.argv[1])); cat=sys.argv[2]
 assert j['ready']==[cat] and j['end'], (j['ready'],j['end'])
 print(cat,j['done'], j['task_sim_s'],j['task_wall_s'],flush=True)
 assert j['done']==['OK|'+cat+'|'+{'Food':'食品区','Daily_Necessities':'日用品区','Electronics':'电子产品区'}[cat]], j['done']
+assert j['announce']==['仿真任务已完成，已将'+cat+'放入'+{'Food':'食品区','Daily_Necessities':'日用品区','Electronics':'电子产品区'}[cat]], j['announce']
 assert j['contact_coverage']['covers_task'] and not j['contact_coverage']['robot_wall_or_cone_contacts'], j['contact_coverage']
 assert j['settled']['verified'] and j['settled']['samples'][-1]['distance']<=.25, j['settled']
 assert j['ocr']['t']<j['warehouse_nav']['t']
