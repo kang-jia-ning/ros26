@@ -1,8 +1,0 @@
-prefix=/home/ucar/gazebo_ws/devel
-
-Name: pose_drive
-Description: Description of pose_drive
-Version: 0.1.0
-Cflags: 
-Libs: -L${prefix}/lib 
-Requires: 
