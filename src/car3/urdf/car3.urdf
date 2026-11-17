@@ -536,7 +536,8 @@
     </inertial>
   </link>
   <joint name="camera_depth_optical_joint" type="fixed">
-    <origin xyz="0 0 0" rpy="1.5707963267948966 0 -1.5707963267948966"/>
+    <!-- Sensor roll is pi: optical right/down/forward = +Y/+Z/+X. -->
+    <origin xyz="0 0 0" rpy="1.5707963267948966 0 1.5707963267948966"/>
     <parent link="camera_depth_link"/>
     <child link="camera_depth_optical_frame"/>
   </joint>
@@ -1092,8 +1093,8 @@
         <alwaysOn>true</alwaysOn>
         <updateRate>20</updateRate>
         <cameraName>depth_camera</cameraName>
-        <imageTopicName>depth/image_raw</imageTopicName>
-        <cameraInfoTopicName>depth/camera_info</cameraInfoTopicName>
+        <imageTopicName>rgb/image_raw</imageTopicName>
+        <cameraInfoTopicName>rgb/camera_info</cameraInfoTopicName>
         <depthImageTopicName>depth/image_raw</depthImageTopicName>
         <depthImageCameraInfoTopicName>depth/camera_info</depthImageCameraInfoTopicName>
         <pointCloudTopicName>depth/points</pointCloudTopicName>

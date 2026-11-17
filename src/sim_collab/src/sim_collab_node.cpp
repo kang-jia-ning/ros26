@@ -131,6 +131,7 @@ class SimCollab {
 
     make_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("move_base/make_plan");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
+    detect_pickup_wrist_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup_wrist");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
     get_link_ = nh_.serviceClient<gazebo_msgs::GetLinkState>("/gazebo/get_link_state");
@@ -177,6 +178,19 @@ class SimCollab {
     if (!arm_pos.empty()) {
       std::lock_guard<std::mutex> lk(joint_mtx_);
       joint_pos_ = arm_pos;
+      const ros::Time now = ros::Time::now();
+      const double age = (now - msg->header.stamp).toSec();
+      bool bounded = observation_target_.size() == 5 && arm_pos.size() == 5 &&
+                     !msg->header.stamp.isZero() && age >= 0 && age <= 0.15;
+      const double limits[] = {0.04, 0.06, 0.16, 0.13, 0.02};
+      for (size_t i = 0; bounded && i < 5; ++i)
+        bounded = std::isfinite(arm_pos[i]) &&
+                  std::abs(wrapAngle(arm_pos[i] - observation_target_[i])) <= limits[i];
+      if (!joint_stamp_.isZero() && (msg->header.stamp - joint_stamp_).toSec() > 0.15)
+        observation_within_since_ = ros::Time();
+      joint_stamp_ = msg->header.stamp;
+      if (!bounded) observation_within_since_ = ros::Time();
+      else if (observation_within_since_.isZero()) observation_within_since_ = joint_stamp_;
     }
   }
 
@@ -193,6 +207,15 @@ class SimCollab {
     std::string item;
     if (!parseItem(msg->data, item)) {
       ROS_ERROR("cannot parse ready signal: %s", msg->data.c_str());
+      busy_ = false;
+      return;
+    }
+    if (observation_motion_failed_) {
+      stopBase();
+      status("arm observation interlock: return was not confirmed; restart required after inspection");
+      std_msgs::String failure;
+      failure.data = "FAIL|" + item + "|arm_interlock";
+      done_pub_.publish(failure);
       busy_ = false;
       return;
     }
@@ -934,11 +957,14 @@ class SimCollab {
     return clearBaseMotion(station, reach * ex, reach * ey, nullptr, why, buffer);
   }
 
-  bool readVisualCube(const std::string& category, Pose6& cube, std::string* label = nullptr) {
+  bool readVisualCube(const std::string& category, Pose6& cube, std::string* label = nullptr,
+                      bool wrist = false) {
     sim_collab::DetectWarehouse query;
     query.request.category = category;
-    if (!detect_pickup_.call(query) || !query.response.found) {
-      ROS_INFO("pickup vision (%s): %s", category.c_str(), query.response.detail.c_str());
+    auto& detector = wrist ? detect_pickup_wrist_ : detect_pickup_;
+    if (!detector.call(query) || !query.response.found) {
+      ROS_INFO("pickup vision %s (%s): %s", wrist ? "wrist" : "base",
+               category.c_str(), query.response.detail.c_str());
       return false;
     }
     const auto& marker = query.response.marker;
@@ -958,6 +984,93 @@ class SimCollab {
     cube.ok = true;
     if (label) *label = query.response.text;
     return true;
+  }
+
+  // Only move the camera arm at a stopped viewpoint. Reserve an extra 4 cm
+  // around the existing collision check for the observed joint oscillation.
+  // Every navigation request is made after the reverse sequence has finished.
+  bool observationArm(const std::vector<double>& target, double duration) {
+    {
+      std::lock_guard<std::mutex> guard(joint_mtx_);
+      observation_target_ = target;
+      observation_within_since_ = ros::Time();
+    }
+    const ros::Time start = ros::Time::now();
+    arm(target, duration);
+    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(20.0);
+    ros::WallRate rate(20);
+    while (ros::ok() && ros::WallTime::now() < deadline) {
+      stopBase();
+      if ((ros::Time::now() - start).toSec() >= duration + 0.4) {
+        std::lock_guard<std::mutex> guard(joint_mtx_);
+        // This confirms bounded feedback, not zero joint velocity. The original
+        // position controller oscillates even in its normal travel posture.
+        if (!observation_within_since_.isZero() &&
+            (ros::Time::now() - joint_stamp_).toSec() <= 0.15 &&
+            (joint_stamp_ - observation_within_since_).toSec() >= 0.5) return true;
+      }
+      rate.sleep();
+    }
+    return false;
+  }
+
+  bool readPickupAtRest(const std::string& category, Pose6& cube, std::string* label = nullptr) {
+    const bool base_found = readVisualCube(category, cube, label);
+    if (!detect_pickup_wrist_.exists() || !waitForStoppedBase()) return base_found;
+    const Pose6 parked = poseOf(robot_);
+    std::string reason;
+    if (parked.ok && (std::abs(parked.roll) > 0.03 || std::abs(parked.pitch) > 0.03)) {
+      status("pickup wrist: keeping travel pose; base tilt exceeds observation envelope");
+      return base_found;
+    }
+    if (!parked.ok || !clearBaseMotion(parked, 0, 0, nullptr, &reason, 0.04)) {
+      status("pickup wrist: keeping travel pose; observation reserve unavailable: " + reason);
+      return base_found;
+    }
+    const std::vector<std::vector<double>> stages = {
+        {0, -0.20, 0, 0, 0}, {0, -0.20, -0.10, 0, 0},
+        {0, -0.20, -0.10, 2.60, 0}, {0, 0, -0.10, 2.60, 0}};
+    status("pickup wrist: base stopped; moving through reserved observation sweep");
+    size_t completed = 0;
+    bool positioned = true;
+    for (; completed < stages.size(); ++completed) {
+      const double duration = completed == 2 ? 2.4 : 0.8;
+      if (!observationArm(stages[completed], duration)) {
+        ++completed;  // Retrace the partly completed segment as well.
+        positioned = false;
+        break;
+      }
+    }
+    Pose6 wrist_cube;
+    std::string wrist_label;
+    const bool wrist_found = positioned && waitForStoppedBase() &&
+                             readVisualCube(category, wrist_cube, &wrist_label, true);
+    bool folded = true;
+    while (completed > 0) {
+      --completed;
+      const auto& previous = completed == 0 ? travel_pose_ : stages[completed - 1];
+      if (!observationArm(previous, completed == 2 ? 2.4 : 0.8)) {
+        folded = false;
+        break;  // Never navigate with an unconfirmed arm transition.
+      }
+    }
+    if (!folded) {
+      status("pickup wrist: arm did not return; navigation stopped");
+      observation_motion_failed_ = true;
+      return false;
+    }
+    if (wrist_found && base_found && std::hypot(cube.x - wrist_cube.x, cube.y - wrist_cube.y) > 0.05) {
+      status("pickup wrist: position disagrees with base camera; rejecting this viewpoint");
+      return false;
+    }
+    if (wrist_found) {
+      cube = wrist_cube;
+      if (label) *label = wrist_label;
+      status("pickup wrist: printed label confirmed with wrist RGB-D; arm returned to travel pose");
+      return true;
+    }
+    status("pickup wrist: label not confirmed; retaining base camera result");
+    return base_found;
   }
 
   bool discoverPickup(const std::string& category, Pose6& cube) {
@@ -996,7 +1109,7 @@ class SimCollab {
         }
         Pose6 sample;
         std::string text;
-        if (readVisualCube(category, sample, &text) &&
+        if (readPickupAtRest(category, sample, &text) &&
             sample.x >= -2.15 && sample.x <= -0.72 &&
             sample.y >= -0.74 && sample.y <= 0.22) {
           if (observed.ok && std::hypot(observed.x - sample.x, observed.y - sample.y) > 0.05) {
@@ -1006,6 +1119,7 @@ class SimCollab {
           observed = sample;
           label = text;
         }
+        if (observation_motion_failed_) return false;
       }
       if (complete && observed.ok) {
         cube = observed;
@@ -1061,13 +1175,14 @@ class SimCollab {
             status("pick spot: local costmap unavailable after stopping");
             return false;
           }
-          const Pose6 measured_base = poseOf(robot_);
           Pose6 measured_cube;
-          if (!readVisualCube(category, measured_cube) ||
+          if (!readPickupAtRest(category, measured_cube) ||
               std::hypot(cube.x - measured_cube.x, cube.y - measured_cube.y) > 0.055) {
+            if (observation_motion_failed_) return false;
             status("pick spot: camera could not confirm the target from this station");
             continue;
           }
+          const Pose6 measured_base = poseOf(robot_);
           if (pickupReserveClear(measured_base, measured_cube, 0.0, &why)) {
             cube = measured_cube;
             ROS_INFO("pick spot: stopped with %.3f m standoff; the TCP correction corridor is clear",
@@ -2143,10 +2258,11 @@ class SimCollab {
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
-  ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_warehouse_;
+  ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_pickup_wrist_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;
+  std::atomic<bool> observation_motion_failed_{false};
 
   std::mutex mtx_;
   ros::Time last_cmd_stamp_;
@@ -2160,6 +2276,8 @@ class SimCollab {
   std::atomic<double> arm_joint_abs_{0.0};
   std::mutex joint_mtx_;
   std::vector<double> joint_pos_;   // arm_joint1..5 原始值（未归一化）
+  std::vector<double> observation_target_;
+  ros::Time joint_stamp_, observation_within_since_;
 
   std::string robot_;
   double pick_standoff_ = 0.46, max_speed_ = 0.16, nudge_speed_ = 0.02;

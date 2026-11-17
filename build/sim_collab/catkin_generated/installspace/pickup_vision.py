@@ -163,6 +163,7 @@ class PickupVision:
         self.camera = rospy.get_param("~camera_namespace", "/pickup_camera").rstrip("/")
         self.frame = rospy.get_param("~map_frame", "map")
         self.horizontal_fov = rospy.get_param("~horizontal_fov", 1.36)
+        self.max_pair_skew = rospy.get_param("~max_pair_skew", 0.045)
         self.min_match = rospy.get_param("~min_match", 0.37)
         self.min_margin = rospy.get_param("~min_margin", 0.06)
         self.backend = rospy.get_param("~backend", "template")
@@ -181,7 +182,8 @@ class PickupVision:
         self.request_lock = threading.Lock()
         self.debug_image = rospy.Publisher("~recognized_image", Image, queue_size=1, latch=True)
         self.debug_patch = rospy.Publisher("~recognized_patch", Image, queue_size=1, latch=True)
-        self.service = rospy.Service("/sim_collab/detect_pickup", DetectWarehouse, self.detect)
+        self.service = rospy.Service(rospy.get_param("~service_name", "/sim_collab/detect_pickup"),
+                                     DetectWarehouse, self.detect)
         rospy.loginfo("Pickup vision ready: backend=%s with RGB-D %s", self.backend, self.camera)
 
     def detect(self, request):
@@ -194,7 +196,10 @@ class PickupVision:
         start = rospy.Time.now()
 
         def capture(rgb, depth):
-            if rgb.header.stamp > start and not received.is_set():
+            if (rgb.header.stamp > start and depth.header.stamp > start
+                    and rgb.header.frame_id == depth.header.frame_id
+                    and abs((rgb.header.stamp - depth.header.stamp).to_sec()) <= self.max_pair_skew
+                    and not received.is_set()):
                 frame[:] = [rgb, depth]
                 received.set()
 
@@ -202,7 +207,7 @@ class PickupVision:
                                            buff_size=12 * 1024 * 1024)
                 for topic in ("/rgb/image_raw", "/depth/image_raw")]
         try:
-            sync = message_filters.ApproximateTimeSynchronizer(subs, 5, 0.045)
+            sync = message_filters.ApproximateTimeSynchronizer(subs, 5, self.max_pair_skew)
             sync.registerCallback(capture)
             if not received.wait(timeout=4.0):
                 return DetectWarehouseResponse(detail="no fresh synchronized pickup RGB-D frame")
