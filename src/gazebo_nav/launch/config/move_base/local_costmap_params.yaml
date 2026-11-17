@@ -1,0 +1,25 @@
+local_costmap:
+  global_frame: map
+  robot_base_frame: base_link
+
+  # 3.0x3.0 m 太小：车在迷宫隔断拐角处 DWA 看不到后续路径，
+  # 反复报 "DWA planner failed to produce path"（实测卡在 (1.36,-0.16)）。
+  # 场景总尺寸仅 5.6x3.9 m，直接放大到 5x5 m 覆盖整个可行区域。
+  width: 5.0
+  height: 5.0
+  resolution: 0.025
+
+  update_frequency: 10.0
+  publish_frequency: 5.0
+
+  static_map: false
+  rolling_window: true
+
+  transform_tolerance: 0.5
+
+  plugins:
+    # 局部代价地图也要吃静态地图：只有 sensor 层时，迷宫墙体对 DWA 不可见，
+    # 于是它规划的轨迹会直接穿过墙，然后在执行时卡死。
+    - {name: static_layer,    type: "costmap_2d::StaticLayer"}
+    - {name: obstacle_layer,  type: "costmap_2d::ObstacleLayer"}
+    - {name: inflation_layer, type: "costmap_2d::InflationLayer"}

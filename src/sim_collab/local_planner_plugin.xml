@@ -1,0 +1,5 @@
+<library path="lib/libcollab_local_planner">
+  <class name="sim_collab/CollabLocalPlanner" type="sim_collab::CollabLocalPlanner" base_class_type="nav_core::BaseLocalPlanner">
+    <description>Footprint-checked holonomic tracking for the competition maze.</description>
+  </class>
+</library>

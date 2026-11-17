@@ -1,0 +1,10 @@
+(cl:defpackage sim_collab-srv
+  (:use )
+  (:export
+   "DETECTWAREHOUSE"
+   "<DETECTWAREHOUSE-REQUEST>"
+   "DETECTWAREHOUSE-REQUEST"
+   "<DETECTWAREHOUSE-RESPONSE>"
+   "DETECTWAREHOUSE-RESPONSE"
+  ))
+

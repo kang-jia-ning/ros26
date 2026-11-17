@@ -1,0 +1,32 @@
+<launch>
+  <arg name="pickup_backend" default="ocr"/>
+  <arg name="gui" default="true"/>
+  <arg name="rviz" default="true"/>
+  <arg name="asr_enabled" default="true"/>
+  <arg name="asr_backend" default="xfyun"/>
+  <arg name="speech_engine" default="tts_xfyun"/>
+  <arg name="mic_device" default="default"/>
+  <arg name="xfyun_config" default="~/.config/voice/xfyun.yaml"/>
+  <arg name="xfyun_voice" default="xiaoyan"/>
+
+  <include file="$(find sim_collab)/launch/demo.launch">
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="navi" value="false"/>
+    <arg name="voice" value="true"/>
+    <arg name="pickup_backend" value="$(arg pickup_backend)"/>
+  </include>
+
+  <include file="$(find sim_collab)/launch/nav_scene.launch">
+    <arg name="rviz" value="$(arg rviz)"/>
+  </include>
+
+  <include file="$(find sim_collab)/launch/voice.launch">
+    <arg name="asr_enabled" value="$(arg asr_enabled)"/>
+    <arg name="asr_backend" value="$(arg asr_backend)"/>
+    <arg name="speech_engine" value="$(arg speech_engine)"/>
+    <arg name="mic_device" value="$(arg mic_device)"/>
+    <arg name="xfyun_config" value="$(arg xfyun_config)"/>
+    <arg name="xfyun_voice" value="$(arg xfyun_voice)"/>
+    <arg name="wait_for_sim" value="true"/>
+  </include>
+</launch>

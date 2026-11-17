@@ -1,0 +1,25 @@
+<launch>
+  <arg name="gui" default="true"/>
+  <arg name="navi" default="false"/>
+  <arg name="item" default="Food"/>
+  <arg name="auto_ready" default="true"/>
+  <arg name="ready_delay" default="30"/>
+
+  <include file="$(find car3)/launch/gazebo.launch">
+    <arg name="gui" value="$(arg gui)"/>
+    <arg name="navi" value="$(arg navi)"/>
+  </include>
+
+  <node name="sim_collab" pkg="sim_collab" type="sim_collab_node" output="screen">
+    <param name="robot_model" value="car3"/>
+    <param name="pick_standoff" value="0.46"/>
+    <param name="move_tol" value="0.02"/>
+    <param name="max_speed" value="0.16"/>
+  </node>
+
+  <!-- 测试用：模拟实体机器人停车后发出的就绪信号；接实车时可关掉 -->
+  <node if="$(arg auto_ready)" name="fake_ready_pub" pkg="sim_collab" type="fake_ready_pub.py" output="screen">
+    <param name="item" value="$(arg item)"/>
+    <param name="delay" value="$(arg ready_delay)"/>
+  </node>
+</launch>

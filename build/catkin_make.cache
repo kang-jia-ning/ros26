@@ -1,0 +1,2 @@
+car3:gazebo_map:gazebo_nav:pose_drive:roboticsgroup_gazebo_plugins:sim_collab
+-DCATKIN_DEVEL_PREFIX=/home/ucar/gazebo_ws/devel -DCMAKE_INSTALL_PREFIX=/home/ucar/gazebo_ws/install -G Unix Makefiles

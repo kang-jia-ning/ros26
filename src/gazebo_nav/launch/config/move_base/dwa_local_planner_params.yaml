@@ -1,0 +1,49 @@
+DWAPlannerROS:
+  # 2026-11-09：odom.twist 已改为位姿差分（真实速度），DWA 速度窗口推算恢复正常。
+  # 之前 twist 回填指令值导致运动学模型失真，DWA 采不出可行轨迹（local_plan
+  # 恒为 1 点、cmd_vel 恒为 ~0）。修复后本组参数重新验证。
+  acc_lim_x: 2.5
+  acc_lim_y: 0.0
+  acc_lim_th: 4.0
+
+  max_vel_x: 0.22
+  min_vel_x: -0.08
+  max_vel_y: 0.0
+  min_vel_y: 0.0
+
+  max_vel_trans: 0.22
+  min_vel_trans: 0.015
+
+  max_vel_theta: 0.9
+  min_vel_theta: 0.0
+
+  trans_stopped_vel: 0.05
+  theta_stopped_vel: 0.05
+
+  yaw_goal_tolerance: 0.08
+  xy_goal_tolerance: 0.03
+  latch_xy_goal_tolerance: false
+
+  sim_time: 2.0
+  sim_granularity: 0.02
+  vx_samples: 20
+  vy_samples: 1
+  vth_samples: 40
+  controller_frequency: 10.0
+
+  # path 权重高于 goal：北侧隔断多，强贴合全局路径能避免局部极值
+  path_distance_bias: 50.0
+  goal_distance_bias: 15.0
+  occdist_scale: 0.01
+  forward_point_distance: 0.15
+  stop_time_buffer: 0.2
+  scaling_speed: 0.20
+  max_scaling_factor: 0.1
+
+  publish_cost_grid: false
+  oscillation_reset_dist: 0.05
+  prune_plan: true
+  global_frame_id: map
+
+  publish_traj_pc: false
+  publish_cost_grid_pc: false

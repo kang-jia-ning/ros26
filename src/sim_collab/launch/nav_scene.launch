@@ -1,0 +1,60 @@
+<launch>
+  <!-- car3 导航：场景地图 + 真值定位 + move_base
+       地图：navigation_world.pgm，根据 math.world 的 17 个墙体碰撞盒生成
+       定位：pose_drive 的 odom 就是世界真值（实测差值 0），map->odom 由 odom_to_map.py 恒等发布
+       局部规划器：朝路径方向行驶，按足迹净空调速
+       实车把 odom_to_map 换成 amcl。 -->
+  <arg name="map_file" default="$(find sim_collab)/maps/navigation_world.yaml"/>
+  <arg name="rviz" default="false"/>
+  <arg name="use_amcl" default="false"/>
+
+  <param name="/use_sim_time" value="true"/>
+
+  <node name="map_server" pkg="map_server" type="map_server" args="$(arg map_file)">
+    <param name="frame_id" value="map"/>
+  </node>
+
+  <node unless="$(arg use_amcl)" name="odom_to_map" pkg="sim_collab" type="odom_to_map.py" output="screen"/>
+
+  <include if="$(arg use_amcl)" file="$(find gazebo_nav)/launch/config/amcl/amcl_omni.launch"/>
+
+  <node name="nav_scan" pkg="sim_collab" type="nav_scan.py" output="screen"/>
+
+  <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
+    <param name="base_global_planner" value="navfn/NavfnROS"/>
+    <param name="base_local_planner" value="sim_collab/CollabLocalPlanner"/>
+
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="global_costmap"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="local_costmap"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/local_costmap_params.yaml" command="load"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/global_costmap_params.yaml" command="load"/>
+    <param name="planner_frequency" value="3.0"/>
+    <param name="recovery_behavior_enabled" value="false"/>
+    <param name="controller_patience" value="5.0"/>
+    <param name="CollabLocalPlanner/max_speed" value="0.31"/>
+    <param name="local_costmap/always_send_full_costmap" value="true"/>
+    <param name="local_costmap/obstacle_layer/laser_scan_sensor/topic" value="/scan_nav"/>
+    <param name="global_costmap/obstacle_layer/laser_scan_sensor/topic" value="/scan_nav"/>
+    <param name="local_costmap/obstacle_layer/footprint_clearing_enabled" value="false"/>
+    <!-- Keep recent real returns while other noisy rays sweep past a cone.
+         Self echoes have already been removed by nav_scan. -->
+    <param name="local_costmap/obstacle_layer/laser_scan_sensor/observation_persistence" value="2.0"/>
+    <param name="global_costmap/obstacle_layer/laser_scan_sensor/observation_persistence" value="2.0"/>
+    <param name="local_costmap/obstacle_layer/laser_scan_sensor/expected_update_rate" value="0.35"/>
+    <param name="global_costmap/update_frequency" value="3.0"/>
+    <rosparam param="local_costmap/footprint">[[0.19,-0.133],[0.19,0.133],[-0.165,0.133],[-0.165,-0.133]]</rosparam>
+    <param name="NavfnROS/allow_unknown" value="false"/>
+    <param name="make_plan_clear_costmap" value="false"/>
+    <param name="make_plan_add_unreachable_goal" value="false"/>
+    <!-- Reserve clearance for turns in the global route while keeping polygon checks locally. -->
+    <rosparam param="global_costmap/footprint">
+      [[0.185, 0.0], [0.131, 0.131], [0.0, 0.185], [-0.131, 0.131],
+       [-0.185, 0.0], [-0.131, -0.131], [0.0, -0.185], [0.131, -0.131]]
+    </rosparam>
+    <param name="global_costmap/inflation_layer/inflation_radius" value="0.29"/>
+    <param name="local_costmap/inflation_layer/inflation_radius" value="0.23"/>
+  </node>
+
+  <node if="$(arg rviz)" name="rviz" pkg="rviz" type="rviz" required="false"
+        args="-d $(find sim_collab)/rviz/car3_nav.rviz"/>
+</launch>

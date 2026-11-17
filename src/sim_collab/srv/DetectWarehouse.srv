@@ -1,0 +1,7 @@
+string category
+---
+bool found
+string text
+float32 confidence
+geometry_msgs/PoseStamped marker
+string detail

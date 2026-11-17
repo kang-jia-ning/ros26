@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>sim_collab</name>
+  <version>0.2.0</version>
+  <description>LEAP ROS PRO 子任务3：实体机器人与 Gazebo 虚拟机器人协同（C++ 控制实现）</description>
+
+  <maintainer email="ucar@example.com">ucar</maintainer>
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>roscpp</depend>
+  <depend>roslib</depend>
+  <depend>rospy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>trajectory_msgs</depend>
+  <depend>gazebo_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+  <depend>actionlib</depend>
+  <depend>move_base_msgs</depend>
+  <depend>nav_core</depend>
+  <depend>pluginlib</depend>
+  <depend>base_local_planner</depend>
+  <exec_depend>navfn</exec_depend>
+  <export>
+    <nav_core plugin="${prefix}/local_planner_plugin.xml"/>
+  </export>
+</package>

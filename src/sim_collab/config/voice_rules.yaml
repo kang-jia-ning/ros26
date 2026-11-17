@@ -1,0 +1,8 @@
+items:
+  Food: [食品, 食物, 吃的, 水果, 粮食]
+  Electronics: [电子, 电子产品, 电脑, 电器]
+  Daily_Necessities: [日用品, 生活用品, 毛巾, 纸巾]
+wake_word: [小车, 开始, 送货]
+wake_required: true
+confirm_required: false
+ignore_words: [实车, 真车]

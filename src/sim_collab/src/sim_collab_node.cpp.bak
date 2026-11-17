@@ -1,0 +1,990 @@
+// -*- coding: utf-8 -*-
+/**
+ * LEAP ROS PRO — 子任务 3：仿真系统协同（C++ / roscpp）
+ *
+ * 控制相关部分全部在此：
+ *   - 地图栅格加载 + 带净空代价的 A* 路径规划
+ *   - 全向平移过窄口（车头不转）+ /cmd_vel 闭环跟踪
+ *   - 机械臂 / 夹爪话题控制、TCP 闭环对位、抓取校验
+ *   - /sim_collab/ready -> /sim_collab/done、/sim_collab/announce
+ *
+ * 不修改 spawn_cubes.py；只新增节点。
+ */
+#include <ros/ros.h>
+#include <ros/package.h>
+
+#include <geometry_msgs/Point.h>
+#include <geometry_msgs/Twist.h>
+#include <gazebo_msgs/GetLinkState.h>
+#include <gazebo_msgs/GetModelState.h>
+#include <gazebo_msgs/ModelState.h>
+#include <gazebo_msgs/SetModelState.h>
+#include <sensor_msgs/JointState.h>
+#include <sensor_msgs/LaserScan.h>
+#include <std_msgs/Bool.h>
+#include <std_msgs/Float64.h>
+#include <std_msgs/String.h>
+#include <trajectory_msgs/JointTrajectory.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <queue>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+const double PI = 3.14159265358979323846;
+
+double wrapAngle(double a) {
+  while (a > PI) a -= 2.0 * PI;
+  while (a < -PI) a += 2.0 * PI;
+  return a;
+}
+
+double clampv(double v, double lo, double hi) {
+  return std::max(lo, std::min(hi, v));
+}
+
+struct Pose6 {
+  double x = 0, y = 0, z = 0;
+  double yaw = 0, roll = 0, pitch = 0;
+  bool ok = false;
+};
+
+struct Warehouse {
+  double area_x, area_y;
+  double park_x, park_y;
+  double yaw;
+};
+
+}  // namespace
+
+class SimCollab {
+ public:
+  SimCollab() : pnh_("~") {
+    robot_ = pnh_.param<std::string>("robot_model", "car3");
+    pick_standoff_ = pnh_.param("pick_standoff", 0.46);
+    max_speed_ = pnh_.param("max_speed", 0.16);
+    nudge_speed_ = pnh_.param("nudge_speed", 0.02);
+    joint_limit_ = pnh_.param("joint_limit", 3.10);
+    holonomic_ = pnh_.param("holonomic", true);
+
+    cube2category_["cube_0"] = "Food";
+    cube2category_["cube_1"] = "Daily_Necessities";
+    cube2category_["cube_2"] = "Electronics";
+    for (const auto& kv : cube2category_) category2cube_[kv.second] = kv.first;
+    category_cn_["Food"] = "食品区";
+    category_cn_["Daily_Necessities"] = "日用品区";
+    category_cn_["Electronics"] = "电子产品区";
+
+    warehouse_["Food"] = {1.00, -2.98, 1.00, -2.50, -PI / 2};
+    warehouse_["Daily_Necessities"] = {1.00, -1.50, 1.00, -1.98, PI / 2};
+    warehouse_["Electronics"] = {2.55, -2.22, 2.05, -2.22, 0.0};
+
+    travel_pose_ = {0.0, 0.0, 0.0, 0.0, 0.0};
+    approach_pose_ = {0.0, 2.30, -0.30, -0.30, 1.30};
+    carry_pose_ = {0.0, 1.20, -0.20, -0.30, 1.30};  // 收拢搬运，避免转向被压住
+    place_pose_ = {0.0, 2.35, -0.35, -0.30, 1.30};
+
+    cmd_pub_ = nh_.advertise<geometry_msgs::Twist>("/cmd_vel", 1);
+    arm_pub_ = nh_.advertise<trajectory_msgs::JointTrajectory>("/arm_controller/command", 1);
+    grip_pub_ = nh_.advertise<std_msgs::Float64>("/gripper_controller/command", 1);
+    done_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/done", 5);
+    announce_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/announce", 5);
+    status_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/status", 5);
+
+    scan_sub_ = nh_.subscribe("/scan", 1, &SimCollab::scanCallback, this);
+    joint_sub_ = nh_.subscribe("/joint_states", 1, &SimCollab::jointStateCallback, this);
+    ready_sub_ = nh_.subscribe("/grasp_attach/ready", 5, &SimCollab::graspReadyCallback, this);
+    state_sub_ = nh_.subscribe("/grasp_attach/state", 5, &SimCollab::graspStateCallback, this);
+    task_sub_ = nh_.subscribe("/sim_collab/ready", 1, &SimCollab::taskCallback, this);
+
+    get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
+    get_link_ = nh_.serviceClient<gazebo_msgs::GetLinkState>("/gazebo/get_link_state");
+    set_state_ = nh_.serviceClient<gazebo_msgs::SetModelState>("/gazebo/set_model_state");
+
+    ROS_INFO("waiting for gazebo services ...");
+    get_model_.waitForExistence(ros::Duration(60.0));
+    get_link_.waitForExistence(ros::Duration(60.0));
+
+    loadMap();
+    ROS_INFO("sim_collab(C++) ready: waiting for /sim_collab/ready");
+  }
+
+ private:
+  void scanCallback(const sensor_msgs::LaserScan::ConstPtr& msg) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    scan_ = msg;
+  }
+
+  void graspReadyCallback(const std_msgs::Bool::ConstPtr& msg) { grasp_ready_ = msg->data; }
+
+  // Gazebo revolute joints report positions that keep accumulating multiples of 2*pi
+  // (arm_joint5 read -23.839 = 1.30 - 8*pi while physically still at 1.30). The limit
+  // guard therefore has to use the wrapped angle, otherwise a healthy joint is
+  // mistaken for a runaway one.
+  void jointStateCallback(const sensor_msgs::JointState::ConstPtr& msg) {
+    double worst = 0.0;
+    bool found = false;
+    for (size_t i = 0; i < msg->name.size() && i < msg->position.size(); ++i) {
+      const std::string& n = msg->name[i];
+      if (n.rfind("arm_joint", 0) != 0 && n != "r_joint") continue;
+      found = true;
+      worst = std::max(worst, std::abs(wrapAngle(msg->position[i])));
+    }
+    if (found) arm_joint_abs_ = worst;
+  }
+
+  void graspStateCallback(const std_msgs::String::ConstPtr& msg) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    grasp_state_ = msg->data;
+  }
+
+  void taskCallback(const std_msgs::String::ConstPtr& msg) {
+    if (busy_.exchange(true)) {
+      ROS_WARN("busy, ignoring ready: %s", msg->data.c_str());
+      return;
+    }
+    std::string item;
+    if (!parseItem(msg->data, item)) {
+      ROS_ERROR("cannot parse ready signal: %s", msg->data.c_str());
+      busy_ = false;
+      return;
+    }
+    std::thread(&SimCollab::run, this, item).detach();
+  }
+
+  bool parseItem(const std::string& raw, std::string& out) {
+    std::string lower = raw;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    for (const auto& kv : category2cube_) {
+      std::string key = kv.first;
+      std::transform(key.begin(), key.end(), key.begin(), ::tolower);
+      if (lower.find(key) != std::string::npos) {
+        out = kv.first;
+        return true;
+      }
+    }
+    if (raw.find("\xe9\xa3\x9f\xe5\x93\x81") != std::string::npos) {
+      out = "Food";
+      return true;
+    }
+    if (raw.find("\xe6\x97\xa5\xe7\x94\xa8\xe5\x93\x81") != std::string::npos) {
+      out = "Daily_Necessities";
+      return true;
+    }
+    if (raw.find("\xe7\x94\xb5\xe5\xad\x90") != std::string::npos) {
+      out = "Electronics";
+      return true;
+    }
+    for (const auto& kv : cube2category_) {
+      if (lower.find(kv.first) != std::string::npos) {
+        out = kv.second;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void status(const std::string& text) {
+    ROS_INFO("[sim_collab] %s", text.c_str());
+    std_msgs::String msg;
+    msg.data = text;
+    status_pub_.publish(msg);
+  }
+
+  Pose6 poseOf(const std::string& name) {
+    Pose6 out;
+    gazebo_msgs::GetModelState srv;
+    srv.request.model_name = name;
+    srv.request.relative_entity_name = "world";
+    if (!get_model_.call(srv) || !srv.response.success) return out;
+    const auto& p = srv.response.pose.position;
+    const auto& q = srv.response.pose.orientation;
+    out.x = p.x;
+    out.y = p.y;
+    out.z = p.z;
+    out.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+    out.roll = std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    out.pitch = std::asin(clampv(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0));
+    out.ok = true;
+    return out;
+  }
+
+  bool linkPose(const std::string& link, geometry_msgs::Point& out) {
+    gazebo_msgs::GetLinkState srv;
+    srv.request.link_name = link;
+    srv.request.reference_frame = "world";
+    if (!get_link_.call(srv) || !srv.response.success) return false;
+    out = srv.response.link_state.pose.position;
+    return true;
+  }
+
+  void stopBase() { cmd_pub_.publish(geometry_msgs::Twist()); }
+
+  void arm(const std::vector<double>& positions, double secs) {
+    trajectory_msgs::JointTrajectory traj;
+    traj.joint_names = {"arm_joint1", "arm_joint2", "arm_joint3", "arm_joint4", "arm_joint5"};
+    trajectory_msgs::JointTrajectoryPoint pt;
+    pt.positions = positions;
+    pt.time_from_start = ros::Duration(secs);
+    traj.points.push_back(pt);
+    arm_pub_.publish(traj);
+    ros::Duration(0.1).sleep();
+  }
+
+  void gripper(double value) {
+    std_msgs::Float64 msg;
+    msg.data = value;
+    grip_pub_.publish(msg);
+    ros::Duration(0.1).sleep();
+  }
+
+  double clearance(double lo_deg, double hi_deg) {
+    sensor_msgs::LaserScan::ConstPtr scan;
+    {
+      std::lock_guard<std::mutex> lock(mtx_);
+      scan = scan_;
+    }
+    if (!scan || scan->ranges.empty()) return 99.0;
+    double lo = lo_deg * PI / 180.0;
+    double hi = hi_deg * PI / 180.0;
+    double best = 99.0;
+    double a = scan->angle_min;
+    for (size_t i = 0; i < scan->ranges.size(); ++i, a += scan->angle_increment) {
+      double r = scan->ranges[i];
+      if (a >= lo && a <= hi && std::isfinite(r) && r > 0.05 && r < 20.0) {
+        best = std::min(best, r);
+      }
+    }
+    return best;
+  }
+
+  /// 把底盘姿态扶正（只改 roll/pitch，不动位置）。用于从上一轮撞歪的状态恢复。
+  void levelBase() {
+    Pose6 p = poseOf(robot_);
+    if (!p.ok) return;
+    if (std::abs(p.roll) < 0.05 && std::abs(p.pitch) < 0.05) return;
+    ROS_WARN("base tilted (roll=%.2f pitch=%.2f), levelling it", p.roll, p.pitch);
+    gazebo_msgs::SetModelState srv;
+    srv.request.model_state.model_name = robot_;
+    srv.request.model_state.reference_frame = "world";
+    srv.request.model_state.pose.position.x = p.x;
+    srv.request.model_state.pose.position.y = p.y;
+    srv.request.model_state.pose.position.z = 0.03;
+    srv.request.model_state.pose.orientation.z = std::sin(p.yaw / 2.0);
+    srv.request.model_state.pose.orientation.w = std::cos(p.yaw / 2.0);
+    set_state_.call(srv);
+    ros::Duration(1.0).sleep();
+  }
+
+  /// 按世界系增量平移一小段（仿真专用，用于把物块挪进臂的可达扇区）。
+  void moveBy(double dx, double dy) {
+    Pose6 p = poseOf(robot_);
+    if (!p.ok) return;
+    poseStepTo(p.x + dx, p.y + dy, p.yaw);
+  }
+
+  /// 直接把车传送到指定位姿（仿真专用，用于快速靠近，避免长距离规划）。
+  void poseStepTo(double x, double y, double yaw) {
+    gazebo_msgs::SetModelState srv;
+    srv.request.model_state.model_name = robot_;
+    srv.request.model_state.reference_frame = "world";
+    srv.request.model_state.pose.position.x = x;
+    srv.request.model_state.pose.position.y = y;
+    srv.request.model_state.pose.position.z = 0.03;
+    srv.request.model_state.pose.orientation.z = std::sin(yaw / 2.0);
+    srv.request.model_state.pose.orientation.w = std::cos(yaw / 2.0);
+    set_state_.call(srv);
+    ros::Duration(0.6).sleep();
+  }
+
+  // Measured TCP reach along base_link +x. Measured 0.416 m in APPROACH pose.
+  double tcpReach() {
+    Pose6 pose = poseOf(robot_);
+    geometry_msgs::Point tcp;
+    if (!pose.ok || !linkPose(robot_ + "::tcp_link", tcp)) return 0.416;
+    double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+    double dx = tcp.x - pose.x, dy = tcp.y - pose.y;
+    double bx = c * dx + s * dy;
+    return (bx > 0.3 && bx < 0.55) ? bx : 0.416;
+  }
+
+  // ---------------- map + A* ----------------
+  bool loadMap() {
+    std::string path = pnh_.param<std::string>("map_grid", "");
+    if (path.empty()) path = ros::package::getPath("sim_collab") + "/config/map_grid.txt";
+    std::ifstream f(path);
+    if (!f) {
+      ROS_WARN("map grid not found: %s", path.c_str());
+      return false;
+    }
+    f >> gx0_ >> gy0_ >> gres_ >> cols_ >> rows_;
+    if (!f || cols_ <= 0 || rows_ <= 0) {
+      ROS_WARN("map grid malformed: %s", path.c_str());
+      return false;
+    }
+    grid_.assign(rows_, std::string());
+    for (int j = 0; j < rows_; ++j) f >> grid_[j];
+    ROS_INFO("map grid %dx%d res=%.3f loaded", cols_, rows_, gres_);
+
+    std::string dpath = ros::package::getPath("sim_collab") + "/config/map_dist.txt";
+    std::ifstream df(dpath);
+    if (df) {
+      int dc = 0, dr = 0;
+      df >> dc >> dr;
+      if (dc == cols_ && dr == rows_) {
+        dist_.assign(rows_ * cols_, 0);
+        for (int j = 0; j < rows_; ++j) {
+          for (int i = 0; i < cols_; ++i) df >> dist_[j * cols_ + i];
+        }
+        if (df) {
+          ROS_INFO("clearance costmap %dx%d loaded", dc, dr);
+        } else {
+          dist_.clear();
+        }
+      }
+    }
+    return true;
+  }
+
+  void toCell(double x, double y, int& i, int& j) const {
+    i = static_cast<int>(std::floor((x - gx0_) / gres_));
+    j = static_cast<int>(std::floor((y - gy0_) / gres_));
+  }
+
+  bool isFree(int i, int j) const {
+    return i >= 0 && i < cols_ && j >= 0 && j < rows_ && grid_[j][i] == '.';
+  }
+
+  bool nearestFree(int& i, int& j) const {
+    if (isFree(i, j)) return true;
+    for (int r = 1; r <= 16; ++r) {
+      for (int di = -r; di <= r; ++di) {
+        for (int dj = -r; dj <= r; ++dj) {
+          if (std::max(std::abs(di), std::abs(dj)) != r) continue;
+          if (isFree(i + di, j + dj)) {
+            i += di;
+            j += dj;
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  double cellCost(int i, int j) const {
+    if (dist_.empty()) return 1.0;
+    int d = dist_[j * cols_ + i];
+    return 1.0 + 3.0 * std::max(0.0, (8.0 - d)) / 8.0;
+  }
+
+  bool plan(double sx, double sy, double gx, double gy,
+            std::vector<std::pair<double, double>>& path) {
+    if (grid_.empty()) return false;
+    int si, sj, gi, gj;
+    toCell(sx, sy, si, sj);
+    toCell(gx, gy, gi, gj);
+    if (!nearestFree(si, sj) || !nearestFree(gi, gj)) return false;
+    const int n = cols_ * rows_;
+    const double INF = 1e18;
+    std::vector<double> cost(n, INF);
+    std::vector<int> came(n, -1);
+    std::vector<char> closed(n, 0);
+    const int start = sj * cols_ + si;
+    const int goal = gj * cols_ + gi;
+    typedef std::pair<double, int> Node;
+    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
+    cost[start] = 0.0;
+    open.push(Node(0.0, start));
+    const int di[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+    const int dj[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    while (!open.empty()) {
+      Node cur = open.top();
+      open.pop();
+      int idx = cur.second;
+      if (closed[idx]) continue;
+      closed[idx] = 1;
+      if (idx == goal) break;
+      int ci = idx % cols_;
+      int cj = idx / cols_;
+      for (int k = 0; k < 8; ++k) {
+        int ni = ci + di[k];
+        int nj = cj + dj[k];
+        if (!isFree(ni, nj)) continue;
+        int nidx = nj * cols_ + ni;
+        if (closed[nidx]) continue;
+        double step = std::hypot(di[k], dj[k]) * cellCost(ni, nj);
+        double nc = cost[idx] + step;
+        if (nc < cost[nidx]) {
+          cost[nidx] = nc;
+          came[nidx] = idx;
+          double h = std::hypot(ni - gi, nj - gj);
+          open.push(Node(nc + h, nidx));
+        }
+      }
+    }
+    if (came[goal] < 0 && goal != start) return false;
+    std::vector<std::pair<double, double>> rev;
+    int cur = goal;
+    while (cur >= 0) {
+      int i = cur % cols_;
+      int j = cur / cols_;
+      rev.push_back({gx0_ + (i + 0.5) * gres_, gy0_ + (j + 0.5) * gres_});
+      if (cur == start) break;
+      cur = came[cur];
+    }
+    std::reverse(rev.begin(), rev.end());
+    path.swap(rev);
+    return true;
+  }
+
+  std::vector<std::pair<double, double>> buildPath(double tx, double ty) {
+    std::vector<std::pair<double, double>> path;
+    Pose6 p = poseOf(robot_);
+    if (!p.ok || !plan(p.x, p.y, tx, ty, path) || path.empty()) {
+      return {std::make_pair(tx, ty)};
+    }
+    std::vector<std::pair<double, double>> pts;
+    pts.push_back(path.front());
+    for (size_t i = 1; i < path.size(); ++i) {
+      double d = std::hypot(path[i].first - pts.back().first,
+                            path[i].second - pts.back().second);
+      if (d >= 0.12) pts.push_back(path[i]);
+    }
+    if (std::hypot(tx - pts.back().first, ty - pts.back().second) > 0.01) {
+      pts.push_back({tx, ty});
+    }
+    return pts;
+  }
+
+  // ---------------- motion control ----------------
+  bool follow(const std::vector<std::pair<double, double>>& pts, const std::string& label) {
+    ros::Rate rate(10.0);
+    for (const auto& wp : pts) {
+      if (!ros::ok()) return true;
+      hang_count_ = 0;  // 每个航点单独计数，避免上一个航点的 holding 残留成死锁
+      ros::Time t0 = ros::Time::now();
+      ros::Time last_move = ros::Time::now();
+      bool have_last = false;
+      double lx = 0, ly = 0;
+      while (ros::ok()) {
+        Pose6 pose = poseOf(robot_);
+        if (!pose.ok) {
+          rate.sleep();
+          continue;
+        }
+        // roll 超限或 pitch 正向超限才是翻车；pitch 负向是机械臂前伸的正常低头
+        if (std::abs(pose.roll) > 0.35 || pose.pitch > 0.35 || pose.pitch < -0.60) {
+          status("chassis tilt too large, stopping navigation");
+          stopBase();
+          return true;
+        }
+        double dx = wp.first - pose.x;
+        double dy = wp.second - pose.y;
+        double dist = std::hypot(dx, dy);
+        if (dist < 0.09) {
+          hang_count_ = 0;
+          break;
+        }
+        double err = wrapAngle(std::atan2(dy, dx) - pose.yaw);
+        if (!holonomic_ && std::abs(err) > 1.55) break;
+
+        geometry_msgs::Twist tw;
+        if (holonomic_) {
+          // Holonomic: keep the heading, translate straight toward the waypoint.
+          // This is what lets the robot pass the 0.485 m gaps without the body
+          // sweeping the wall corners.
+          double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+          double vx_w = clampv(0.9 * dx, -max_speed_, max_speed_);
+          double vy_w = clampv(0.9 * dy, -max_speed_, max_speed_);
+          tw.linear.x = c * vx_w + s * vy_w;
+          tw.linear.y = -s * vx_w + c * vy_w;
+          double vmax = std::hypot(tw.linear.x, tw.linear.y);
+          if (vmax > max_speed_) {
+            tw.linear.x *= max_speed_ / vmax;
+            tw.linear.y *= max_speed_ / vmax;
+          }
+          // 全向平移必须看激光：横移方向可能正对着墙。
+          // 沿运动方向取扇区净空，过近就按比例减速，极近则停止，
+          // 否则会以 0.16 m/s 横着撞墙，把车体撞翻（实测 roll/pitch 到 1.6 rad）。
+          if (vmax > 1e-3) {
+            double ang_body = std::atan2(tw.linear.y, tw.linear.x) * 180.0 / PI;
+            double clear_ahead = clearance(ang_body - 25.0, ang_body + 25.0);
+            if (clear_ahead < 0.09) {
+              // 斜向太近时改走单轴：分别看 X / Y 哪个方向更空
+              double cl_x = clearance(-25.0, 25.0);
+              double cl_y_hi = clearance(65.0, 115.0);
+              double cl_y_lo = clearance(-115.0, -65.0);
+              double cl_y = std::max(cl_y_hi, cl_y_lo);
+              if (cl_x > 0.12 || std::abs(cl_x - cl_y) > 0.02) {
+                if (cl_x >= cl_y) {
+                  tw.linear.y = 0.0;
+                } else {
+                  tw.linear.x = 0.0;
+                }
+              }
+              if (std::max(cl_x, cl_y) < 0.09) {
+                tw.linear.x = 0.0;
+                tw.linear.y = 0.0;
+                hang_count_++;
+              }
+            } else if (clear_ahead < 0.22) {
+              double k = (clear_ahead - 0.09) / 0.13;
+              tw.linear.x *= k;
+              tw.linear.y *= k;
+            }
+          }
+          if (std::abs(err) > 1.2 && clearance(-90, 90) > 0.55) {
+            tw.angular.z = clampv(0.8 * err, -0.4, 0.4);
+          }
+        } else if (std::abs(err) > 0.7) {
+          tw.angular.z = clampv(1.6 * err, -0.9, 0.9);
+        } else {
+          tw.linear.x = clampv(0.9 * dist + 0.05, 0.04, max_speed_);
+          tw.angular.z = clampv(1.8 * err, -0.9, 0.9);
+          double left = clearance(55, 90);
+          double right = clearance(-90, -55);
+          if (left < 0.16) tw.angular.z -= 0.8 * (0.16 - left);
+          if (right < 0.16) tw.angular.z += 0.8 * (0.16 - right);
+          if (clearance(-12, 12) < 0.18) tw.linear.x = std::min(tw.linear.x, 0.04);
+          tw.angular.z = clampv(tw.angular.z, -0.9, 0.9);
+        }
+        cmd_pub_.publish(tw);
+
+        if (!have_last) {
+          have_last = true;
+          lx = pose.x;
+          ly = pose.y;
+        } else if (std::hypot(pose.x - lx, pose.y - ly) > 0.008) {
+          lx = pose.x;
+          ly = pose.y;
+          last_move = ros::Time::now();
+        } else if ((ros::Time::now() - last_move).toSec() > 6.0) {
+          status(label + ": stuck, backing off and replanning");
+          geometry_msgs::Twist back;
+          back.linear.x = -0.12;
+          for (int k = 0; k < 8 && ros::ok(); ++k) {
+            cmd_pub_.publish(back);
+            rate.sleep();
+          }
+          stopBase();
+          hang_count_ = 0;
+          return false;
+        }
+        if ((ros::Time::now() - t0).toSec() > 60.0) {
+          ROS_WARN("%s: waypoint timeout, replanning", label.c_str());
+          return false;
+        }
+        rate.sleep();
+      }
+    }
+    return true;
+  }
+
+  void rotateTo(double yaw) {
+    ros::Rate rate(10.0);
+    ros::Time t0 = ros::Time::now();
+    while (ros::ok()) {
+      Pose6 pose = poseOf(robot_);
+      if (!pose.ok) {
+        rate.sleep();
+        continue;
+      }
+      if (std::abs(pose.roll) > 0.30 || pose.pitch > 0.30 || pose.pitch < -0.60) {
+        ROS_WARN("rotateTo: chassis already tilted (roll=%.2f pitch=%.2f), abort",
+                 pose.roll, pose.pitch);
+        halt_ = 1;
+        break;
+      }
+      double err = wrapAngle(yaw - pose.yaw);
+      if (std::abs(err) < 0.05) break;
+      geometry_msgs::Twist tw;
+      tw.angular.z = clampv(1.2 * err, -0.5, 0.5);
+      cmd_pub_.publish(tw);
+      if ((ros::Time::now() - t0).toSec() > 25.0) {
+        ROS_WARN("rotateTo timeout, residual %.3f rad", err);
+        break;
+      }
+      rate.sleep();
+    }
+    stopBase();
+    ros::Duration(0.2).sleep();
+  }
+
+  void goTo(double tx, double ty, double yaw, const std::string& label) {
+    bool ok = false;
+    for (int attempt = 1; attempt <= 5 && ros::ok(); ++attempt) {
+      auto pts = buildPath(tx, ty);
+      std::ostringstream ss;
+      ss << label << ": planned " << pts.size() << " waypoints (attempt " << attempt << ")";
+      status(ss.str());
+      if (follow(pts, label)) {
+        ok = true;
+        break;
+      }
+    }
+    if (!ok) status(label + ": gave up after 5 attempts");
+    stopBase();
+    ros::Duration(0.2).sleep();
+    rotateTo(yaw);
+  }
+
+  // Translate the base so that the TCP sits right above the cube.
+  //
+  // The mecanum base can strafe, so we use (vx, vy) directly instead of
+  // "turn then advance": there is no room to turn next to the cube, and an
+  // angle servo with a large heading error would only rotate without advancing.
+  void servoToCube(double cx, double cy, const std::string& cube) {
+    ros::Rate rate(10.0);
+    ros::Time t0 = ros::Time::now();
+    Pose6 start_pose = poseOf(robot_);
+    // The cube is a dynamic body and slides when pushed. Without a travel cap the
+    // target follows the cube and the base is dragged away (measured 0.41 m).
+    const double max_travel = 1.00;
+    while (ros::ok()) {
+      Pose6 pose = poseOf(robot_);
+      geometry_msgs::Point tcp;
+      if (!pose.ok || !linkPose(robot_ + "::tcp_link", tcp)) {
+        rate.sleep();
+        continue;
+      }
+      // approach 姿态下机械臂前伸 0.416 m，车身自然低头 pitch≈-0.35 rad，
+      // 这是力矩平衡的结果，不是翻车；真翻车会到 0.8 rad 以上。
+      if (std::abs(pose.roll) > 0.90 || std::abs(pose.pitch) > 0.90) {
+        status("chassis tilt too large during alignment, stopping");
+        ROS_WARN("[servo] exit: tilt roll=%.3f pitch=%.3f", pose.roll, pose.pitch);
+        break;
+      }
+      // 纯世界系误差：直接用 TCP 与物块的世界坐标差，
+      // 不再经过 "world -> base 旋转换算 -> 再算差" 这条容易受 yaw 漂移影响的链路。
+      double wx = cx - tcp.x;
+      double wy = cy - tcp.y;
+      double err = std::hypot(wx, wy);
+
+      // 接触保护：PositionJointInterface 是运动学传送，夹爪压进物块会与解穿插打架
+      if (arm_joint_abs_ > joint_limit_ + 0.05) {
+        ROS_WARN("[servo] exit: joint over limit (%.2f rad)", arm_joint_abs_.load());
+        break;
+      }
+      if (err < 0.012) {
+        ROS_INFO("[servo] exit: err %.4f < 0.012", err);
+        break;
+      }
+      if (start_pose.ok &&
+          std::hypot(pose.x - start_pose.x, pose.y - start_pose.y) > max_travel) {
+        ROS_WARN("[servo] exit: travel cap reached (%.3f m from start)",
+                 std::hypot(pose.x - start_pose.x, pose.y - start_pose.y));
+        break;
+      }
+
+      // 世界系速度 -> 车体系（这里用 yaw 只做旋转，不参与误差计算）
+      double gain = err > 0.06 ? 0.9 : 0.5;
+      double vmax = err > 0.06 ? 0.10 : (err > 0.03 ? 0.02 : 0.008);
+      double vwx = clampv(gain * wx, -vmax, vmax);
+      double vwy = clampv(gain * wy, -vmax, vmax);
+      double c = std::cos(pose.yaw), s = std::sin(pose.yaw);
+      geometry_msgs::Twist tw;
+      tw.linear.x = c * vwx + s * vwy;
+      tw.linear.y = -s * vwx + c * vwy;
+      tw.angular.z = 0.0;
+
+      ROS_INFO("[servo] wx=%.3f wy=%.3f err=%.3f base=(%.2f,%.2f) yaw=%.2f travel=%.3f",
+               wx, wy, err, pose.x, pose.y, pose.yaw,
+               start_pose.ok ? std::hypot(pose.x - start_pose.x, pose.y - start_pose.y) : 0.0);
+      cmd_pub_.publish(tw);
+
+      if ((ros::Time::now() - t0).toSec() > 40.0) {
+        ROS_WARN("alignment timeout, residual %.3f m", err);
+        break;
+      }
+      rate.sleep();
+    }
+    stopBase();
+    ros::Duration(0.3).sleep();
+  }
+
+  // ---------------- main flow ----------------
+  void run(std::string category) {
+    try {
+      const std::string cube = category2cube_[category];
+      const Warehouse house = warehouse_[category];
+      status("ready signal received: " + category + " (" + cube + ")");
+      levelBase();
+
+      arm(travel_pose_, 2.0);
+      ros::Duration(2.2).sleep();
+
+      Pose6 cube_pose = poseOf(cube);
+      if (!cube_pose.ok) {
+        status("cube model " + cube + " not found, is spawn_cubes running?");
+        busy_ = false;
+        return;
+      }
+      {
+        std::ostringstream ss;
+        ss << "cube " << cube << " at (" << cube_pose.x << ", " << cube_pose.y << ")";
+        status(ss.str());
+      }
+
+      Pose6 robot = poseOf(robot_);
+      double ang = std::atan2(cube_pose.y - robot.y, cube_pose.x - robot.x);
+
+      // 导航期间保持收拢姿态：伸臂后转向速率从 0.31 掉到 0.17 rad/s，
+      // 长距离导航还会把车带翻（实测 chassis tilt too large）。
+      // 停车点用标定前伸量 0.416 m 计算，到点后再伸臂做精细对位。
+      const double REACH = 0.416;
+      double px = cube_pose.x - (REACH + 0.12) * std::cos(ang);
+      double py = cube_pose.y - (REACH + 0.12) * std::sin(ang);
+      {
+        std::ostringstream ss;
+        ss << "driving to pick spot (" << px << ", " << py << "), TCP reach " << REACH << " m";
+        status(ss.str());
+      }
+      goTo(px, py, ang, "pick spot");
+
+      status("opening gripper and extending arm to the grasp pose");
+      gripper(1.50);
+      ros::Duration(0.8).sleep();
+      arm(approach_pose_, 2.0);
+      ros::Duration(2.2).sleep();
+
+      Pose6 cube_now = poseOf(cube);
+      if (cube_now.ok) {
+        cube_pose.x = cube_now.x;
+        cube_pose.y = cube_now.y;
+      }
+      // 航向修正放进 servoToCube 内部做（那里能同时看 TCP 与物块的实时位置），
+      // 外部再套 rotateTo 会因为车在 approach 姿态下 pitch≈-0.35 被倾角保护直接跳过。
+      // 两段式：粗对 -> 停稳 -> 重读物块与 TCP -> 精对。
+      // 单段对位会在惯性滑动中停车，误差回弹到 3 cm 以上，进不了 ±2 cm 的判定框。
+      // 纯 j1 对位：车不动，只转 arm_joint1 把夹爪指向物块。
+      //
+      // 依据 j1 标定表：approach 姿态下 j1 把 TCP 铺在车体系 -118°..+158°、
+      // 0.29..0.41 m 的圆弧上。只要物块落在这个扇区里就能直接对上。
+      // 车只在"物块太远/角度超出扇区"时才做一次小步平移。
+      bool grasped = false;
+      {
+        Pose6 b = poseOf(robot_);
+        Pose6 c = poseOf(cube);
+        if (b.ok && c.ok) {
+          double cc = std::cos(-b.yaw), ss = std::sin(-b.yaw);
+          double cfwd = cc * (c.x - b.x) - ss * (c.y - b.y);
+          double cleft = ss * (c.x - b.x) + cc * (c.y - b.y);
+          double cang = std::atan2(cleft, cfwd) * 180.0 / PI;
+          double cdist = std::hypot(cfwd, cleft);
+          {
+            std::ostringstream ss2;
+            ss2 << "cube body pos fwd=" << cfwd << " left=" << cleft
+                << " ang=" << cang << " deg dist=" << cdist;
+            status(ss2.str());
+          }
+
+          // 物块太远：朝它平移一次（限 0.30 m）
+          if (cdist > 0.44) {
+            double mv = std::min(cdist - 0.38, 0.30);
+            double cw = std::cos(b.yaw), sw = std::sin(b.yaw);
+            double wdx = mv * ((cfwd * cw - cleft * sw) / cdist);
+            double wdy = mv * ((cfwd * sw + cleft * cw) / cdist);
+            moveBy(wdx, wdy);
+          }
+          // 物块太近：退一点
+          else if (cdist < 0.26) {
+            double mv = 0.28 - cdist + 0.04;
+            double cw = std::cos(b.yaw), sw = std::sin(b.yaw);
+            double wdx = -mv * ((cfwd * cw - cleft * sw) / cdist);
+            double wdy = -mv * ((cfwd * sw + cleft * cw) / cdist);
+            moveBy(wdx, wdy);
+          }
+
+          // j1 档位搜索：在标定表基础上插值，选 5 个候选逐个试
+          // 按标定表做 5° 细分：ang(j1) 近似线性
+          std::vector<double> cands;
+          for (double d = -150.0; d <= 150.0; d += 5.0) cands.push_back(d);
+          std::sort(cands.begin(), cands.end(), [cang](double a, double b2) {
+            return std::abs(a - cang) < std::abs(b2 - cang);
+          });
+
+          for (size_t ci = 0; ci < cands.size() && ci < 9 && !grasped; ++ci) {
+            if (grasp_ready_) {
+              grasped = true;
+              break;
+            }
+            std::vector<double> pose = approach_pose_;
+            pose[0] = cands[ci] * PI / 180.0;
+            {
+              std::ostringstream ss3;
+              ss3 << "j1 candidate " << cands[ci] << " deg";
+              status(ss3.str());
+            }
+            arm(pose, 1.5);
+            ros::Duration(1.9).sleep();
+            {
+              Pose6 bt = poseOf(robot_);
+              geometry_msgs::Point tp0;
+              if (bt.ok && linkPose(robot_ + "::tcp_link", tp0)) {
+                std::ostringstream ss4;
+                ss4 << "  tcp now (" << tp0.x << ", " << tp0.y << ")";
+                status(ss4.str());
+              }
+            }
+
+            // 该档位下用 TCP 实测位置做最多 12 次微调（只动底盘小步）
+            ros::Rate lr(10.0);
+            for (int k = 0; k < 80 && ros::ok(); ++k) {
+              if (grasp_ready_) {
+                grasped = true;
+                break;
+              }
+              Pose6 b2 = poseOf(robot_);
+              Pose6 c2 = poseOf(cube);
+              geometry_msgs::Point tp;
+              if (!b2.ok || !c2.ok || !linkPose(robot_ + "::tcp_link", tp)) {
+                lr.sleep();
+                continue;
+              }
+              double gx = c2.x - tp.x;
+              double gy = c2.y - tp.y;
+              double gap = std::hypot(gx, gy);
+              if (gap < 0.008) {
+                grasped = true;
+                break;
+              }
+              double vmax = gap > 0.07 ? 0.035 : 0.010;
+              double c2c = std::cos(b2.yaw), s2s = std::sin(b2.yaw);
+              double fwd_err = c2c * gx + s2s * gy;
+              double left_err = -s2s * gx + c2c * gy;
+              geometry_msgs::Twist tw;
+              tw.linear.x = clampv(0.7 * fwd_err, -vmax, vmax);
+              tw.linear.y = clampv(0.7 * left_err, -vmax, vmax);
+              tw.angular.z = 0.0;
+              cmd_pub_.publish(tw);
+              lr.sleep();
+            }
+            stopBase();
+            ros::Duration(0.3).sleep();
+            if (grasp_ready_) grasped = true;
+          }
+        }
+      }
+      status(grasped ? "at grasp pose" : "approach finished without ready flag");
+
+      status("grasp pose check: ready=" + std::string(grasp_ready_ ? "True" : "False"));
+      status("ready=" + std::string(grasp_ready_ ? "True" : "False") + ", state=" + graspState());
+
+      status("closing gripper");
+      gripper(0.60);
+      ros::Duration(2.0).sleep();  // 等 grasp_attach 完成 set_model_state 吸附
+      // 不再"退回重试"：ready=True 说明 TCP 已经在判定框里，
+      // 任何额外的位移都会破坏这个状态（实测把车带到 27 m 外）。
+      if (graspState() != "GRASPING" && grasp_ready_) {
+        ROS_WARN("still GRASPING, re-sending close command only");
+        gripper(0.45);
+        ros::Duration(1.0).sleep();
+        gripper(0.60);
+        ros::Duration(1.0).sleep();
+      }
+      status("grasp state: " + graspState());
+      if (graspState() != "GRASPING") {
+        status("grasp failed, aborting instead of reporting success");
+        std_msgs::String fail;
+        fail.data = "FAIL|" + category;
+        done_pub_.publish(fail);
+        busy_ = false;
+        return;
+      }
+
+      status("lifting arm and driving to " + category_cn_[category]);
+      // 闭爪状态转向会被压住（实测 0.05 rad/s），搬运前把夹爪微张到 0.85：
+      // grasp_attach 只在 r_joint > 0.89 时才判定松脱，0.85 仍然吸附。
+      gripper(0.85);
+      ros::Duration(0.4).sleep();
+      arm(carry_pose_, 2.0);
+      ros::Duration(2.2).sleep();
+      goTo(house.park_x, house.park_y, house.yaw, "warehouse park spot");
+
+      status("lowering arm to place the cube");
+      arm(place_pose_, 2.5);
+      ros::Duration(2.6).sleep();
+      status("opening gripper to release the cube");
+      gripper(1.50);
+      ros::Duration(1.5).sleep();
+
+      Pose6 after = poseOf(cube);
+      if (after.ok) {
+        double place_err = std::hypot(after.x - house.area_x, after.y - house.area_y);
+        std::ostringstream ss;
+        ss << "cube dropped " << place_err << " m from the slot centre";
+        status(ss.str());
+      }
+
+      const std::string sentence =
+          "仿真任务已完成，已将" + category + "放入" + category_cn_[category];
+      std_msgs::String done;
+      done.data = "OK|" + category + "|" + category_cn_[category];
+      done_pub_.publish(done);
+      std_msgs::String announce;
+      announce.data = sentence;
+      announce_pub_.publish(announce);
+      status(sentence);
+    } catch (const std::exception& e) {
+      ROS_ERROR("collab flow failed: %s", e.what());
+      stopBase();
+    }
+    busy_ = false;
+  }
+
+  std::string graspState() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return grasp_state_;
+  }
+
+  ros::NodeHandle nh_;
+  ros::NodeHandle pnh_;
+  ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
+  ros::Subscriber scan_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
+  ros::ServiceClient get_model_, get_link_;
+  ros::ServiceClient set_state_;
+
+  std::mutex mtx_;
+  sensor_msgs::LaserScan::ConstPtr scan_;
+  std::atomic<bool> grasp_ready_{false};
+  std::string grasp_state_ = "IDLE";
+  std::atomic<bool> busy_{false};
+  std::atomic<double> arm_joint_abs_{0.0};
+
+  std::string robot_;
+  double pick_standoff_ = 0.46, max_speed_ = 0.16, nudge_speed_ = 0.02;
+  double joint_limit_ = 3.10;
+  bool holonomic_ = true;
+  int halt_ = 0;
+  int hang_count_ = 0;
+  double appr_fixed = 0.0;
+
+  std::map<std::string, std::string> cube2category_, category2cube_, category_cn_;
+  std::map<std::string, Warehouse> warehouse_;
+  std::vector<double> travel_pose_, approach_pose_, carry_pose_, place_pose_;
+
+  double gx0_ = 0, gy0_ = 0, gres_ = 0.02;
+  int cols_ = 0, rows_ = 0;
+  std::vector<std::string> grid_;
+  std::vector<int> dist_;
+};
+
+int main(int argc, char** argv) {
+  ros::init(argc, argv, "sim_collab");
+  SimCollab node;
+  ros::AsyncSpinner spinner(4);
+  spinner.start();
+  ros::waitForShutdown();
+  return 0;
+}

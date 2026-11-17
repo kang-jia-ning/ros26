@@ -1,0 +1,9 @@
+<launch>
+  <!-- 只启动协同编排节点，仿真由 car3/gazebo.launch 负责 -->
+  <node name="sim_collab" pkg="sim_collab" type="sim_collab_node" output="screen">
+    <param name="robot_model" value="car3"/>
+    <param name="pick_standoff" value="0.46"/>
+    <param name="move_tol" value="0.02"/>
+    <param name="max_speed" value="0.16"/>
+  </node>
+</launch>

@@ -1,0 +1,57 @@
+cmake_minimum_required(VERSION 3.0.2)
+project(sim_collab)
+
+find_package(catkin REQUIRED COMPONENTS
+  roscpp
+  roslib
+  rospy
+  std_msgs
+  geometry_msgs
+  nav_msgs
+  sensor_msgs
+  trajectory_msgs
+  gazebo_msgs
+  tf2
+  tf2_ros
+  actionlib
+  move_base_msgs
+  nav_core
+  pluginlib
+  base_local_planner
+)
+
+catkin_package(LIBRARIES collab_local_planner)
+
+include_directories(${catkin_INCLUDE_DIRS})
+
+add_library(collab_local_planner src/collab_local_planner.cpp)
+target_link_libraries(collab_local_planner ${catkin_LIBRARIES})
+add_dependencies(collab_local_planner ${catkin_EXPORTED_TARGETS})
+
+install(TARGETS collab_local_planner LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
+install(FILES local_planner_plugin.xml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
+
+# C++ 版协同节点（A*、路径跟踪、机械臂/夹爪控制全在 C++ 里）
+add_executable(sim_collab_node src/sim_collab_node.cpp)
+target_link_libraries(sim_collab_node ${catkin_LIBRARIES})
+add_dependencies(sim_collab_node ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+
+# C++ 版真值定位（map->odom）
+add_executable(ground_truth_tf src/ground_truth_tf.cpp)
+target_link_libraries(ground_truth_tf ${catkin_LIBRARIES})
+add_dependencies(ground_truth_tf ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+
+install(TARGETS sim_collab_node ground_truth_tf
+  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)
+
+install(DIRECTORY launch config cartographer rviz maps
+  DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}
+)
+
+catkin_install_python(PROGRAMS
+  scripts/sim_collab_node.py
+  scripts/fake_ready_pub.py
+  scripts/ground_truth_tf.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)

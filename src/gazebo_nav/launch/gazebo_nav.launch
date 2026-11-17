@@ -1,0 +1,35 @@
+<launch>
+  <arg name="map_file" default="$(find gazebo_map)/map/ros_map_thin.yaml"/>
+  <arg name="localization" default="ground_truth"/>  <!-- ground_truth | amcl -->
+  <arg name="rviz" default="false"/>
+  <arg name="rviz_config" default=""/>
+
+  <node name="map_server" pkg="map_server" type="map_server" args="$(arg map_file)"/>
+
+  <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
+    <param name="base_global_planner" value="global_planner/GlobalPlanner"/>
+    <param name="base_local_planner" value="dwa_local_planner/DWAPlannerROS"/>
+
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="global_costmap" />
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="local_costmap" />
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/global_planner_params.yaml" command="load" />
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/dwa_local_planner_params.yaml" command="load" />
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/local_costmap_params.yaml" command="load" />
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/global_costmap_params.yaml" command="load" />
+
+  </node>
+
+  <!-- 仿真用真值定位（发布 map->odom），与 AMCL 二选一 -->
+  <node if="$(eval arg('localization') == 'ground_truth')"
+        name="ground_truth_tf" pkg="sim_collab" type="ground_truth_tf" output="screen">
+    <param name="robot_model" value="car3"/>
+    <param name="rate" value="30"/>
+  </node>
+
+  <include if="$(eval arg('localization') == 'amcl')"
+           file="$(find gazebo_nav)/launch/config/amcl/amcl_omni.launch" />
+
+  <!-- 原文件写死了 /home/howard/Desktop/20.rviz，这里改成可选 -->
+  <node if="$(eval arg('rviz_config') != '')" name="rviz" pkg="rviz" type="rviz"
+        required="false" args="-d $(arg rviz_config)" />
+</launch>

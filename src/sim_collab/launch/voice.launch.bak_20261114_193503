@@ -1,0 +1,21 @@
+<launch>
+  <arg name="asr_backend" default="vosk"/>
+  <arg name="asr_enabled" default="true"/>
+  <arg name="rules_file" default="$(find sim_collab)/config/voice_rules.yaml"/>
+  <arg name="model_dir" default="~/voice/vosk-model"/>
+  <arg name="mic_device" default="default"/>
+  <arg name="xfyun_config" default="~/.config/voice/xfyun.yaml"/>
+  <arg name="speech_engine" default="tts_local"/>
+  <arg name="speech_voice" default="cmn"/>
+
+  <node name="voice_dispatch" pkg="sim_collab" type="voice_dispatch.py" output="screen">
+    <param name="asr_backend" value="$(arg asr_backend)" type="str"/>
+    <param name="asr_enabled" value="$(arg asr_enabled)" type="bool"/>
+    <param name="rules_file" value="$(arg rules_file)"/>
+    <param name="model_dir" value="$(arg model_dir)"/>
+    <param name="mic_device" value="$(arg mic_device)"/>
+    <param name="xfyun_config" value="$(arg xfyun_config)"/>
+    <param name="speech_engine" value="$(arg speech_engine)"/>
+    <param name="speech_voice" value="$(arg speech_voice)"/>
+  </node>
+</launch>

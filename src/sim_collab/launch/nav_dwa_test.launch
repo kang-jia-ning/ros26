@@ -1,0 +1,75 @@
+<launch>
+  <!-- DWA 验证版：odom.twist 已修复为真实速度，本文件把 DWA 全部参数显式写死，
+       排除 roslaunch 参数加载顺序问题（运行时 rosparam set 对已初始化的
+       DynamicallyLoaded 参数不生效，必须重启 move_base 才可靠）。 -->
+  <arg name="map_file" default="$(find sim_collab)/maps/scene.yaml"/>
+  <param name="/use_sim_time" value="true"/>
+
+  <node name="map_server" pkg="map_server" type="map_server" args="$(arg map_file)">
+    <param name="frame_id" value="map"/>
+  </node>
+  <node name="odom_to_map" pkg="sim_collab" type="odom_to_map.py" output="screen"/>
+
+  <node pkg="move_base" type="move_base" respawn="false" name="move_base" output="screen">
+    <param name="base_global_planner" value="global_planner/GlobalPlanner"/>
+    <param name="base_local_planner" value="dwa_local_planner/DWAPlannerROS"/>
+
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="global_costmap"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/costmap_common_params.yaml" command="load" ns="local_costmap"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/global_planner_params.yaml" command="load"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/local_costmap_params.yaml" command="load"/>
+    <rosparam file="$(find gazebo_nav)/launch/config/move_base/global_costmap_params.yaml" command="load"/>
+
+    <!-- DWA 参数逐条写死，含容易踩坑的 acc_lim_trans/acc_lim_theta
+         （这两个是 TrajectoryPlannerROS 的同名参数，DWA 会继承默认值
+         0.1 / 3.2，导致速度变化被限死） -->
+    <group ns="DWAPlannerROS">
+      <param name="acc_lim_x" value="2.5"/>
+      <param name="acc_lim_y" value="0.0"/>
+      <param name="acc_lim_th" value="4.0"/>
+      <param name="acc_lim_trans" value="2.5"/>
+      <param name="acc_lim_theta" value="4.0"/>
+
+      <param name="max_vel_x" value="0.22"/>
+      <param name="min_vel_x" value="0.02"/>
+      <param name="max_vel_y" value="0.0"/>
+      <param name="min_vel_y" value="0.0"/>
+      <param name="max_vel_trans" value="0.22"/>
+      <param name="min_vel_trans" value="0.02"/>
+      <param name="max_vel_theta" value="0.9"/>
+      <param name="min_vel_theta" value="0.0"/>
+      <param name="trans_stopped_vel" value="0.01"/>
+      <param name="theta_stopped_vel" value="0.05"/>
+
+      <param name="yaw_goal_tolerance" value="0.08"/>
+      <param name="xy_goal_tolerance" value="0.03"/>
+      <param name="latch_xy_goal_tolerance" value="false"/>
+
+      <param name="sim_time" value="2.0"/>
+      <param name="sim_granularity" value="0.02"/>
+      <param name="angular_sim_granularity" value="0.05"/>
+      <param name="vx_samples" value="20"/>
+      <param name="vy_samples" value="1"/>
+      <param name="vth_samples" value="40"/>
+      <param name="controller_frequency" value="10.0"/>
+
+      <param name="path_distance_bias" value="50.0"/>
+      <param name="goal_distance_bias" value="15.0"/>
+      <param name="occdist_scale" value="0.01"/>
+      <param name="forward_point_distance" value="0.15"/>
+      <param name="stop_time_buffer" value="0.2"/>
+      <param name="scaling_speed" value="0.20"/>
+      <param name="max_scaling_factor" value="0.1"/>
+      <param name="twirling_scale" value="0.0"/>
+
+      <param name="oscillation_reset_dist" value="0.05"/>
+      <param name="oscillation_reset_angle" value="0.2"/>
+      <param name="prune_plan" value="true"/>
+      <param name="global_frame_id" value="map"/>
+      <param name="use_dwa" value="true"/>
+      <param name="publish_cost_grid" value="false"/>
+      <param name="publish_traj_pc" value="false"/>
+      <param name="publish_cost_grid_pc" value="false"/>
+    </group>
+  </node>
+</launch>
