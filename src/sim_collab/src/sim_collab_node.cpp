@@ -131,7 +131,6 @@ class SimCollab {
 
     make_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("move_base/make_plan");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
-    detect_pickup_wrist_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup_wrist");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
     get_link_ = nh_.serviceClient<gazebo_msgs::GetLinkState>("/gazebo/get_link_state");
@@ -961,14 +960,11 @@ class SimCollab {
     return clearBaseMotion(station, reach * ex, reach * ey, nullptr, why, buffer);
   }
 
-  bool readVisualCube(const std::string& category, Pose6& cube, std::string* label = nullptr,
-                      bool wrist = false) {
+  bool readVisualCube(const std::string& category, Pose6& cube, std::string* label = nullptr) {
     sim_collab::DetectWarehouse query;
     query.request.category = category;
-    auto& detector = wrist ? detect_pickup_wrist_ : detect_pickup_;
-    if (!detector.call(query) || !query.response.found) {
-      ROS_INFO("pickup vision %s (%s): %s", wrist ? "wrist" : "base",
-               category.c_str(), query.response.detail.c_str());
+    if (!detect_pickup_.call(query) || !query.response.found) {
+      ROS_INFO("pickup vision base (%s): %s", category.c_str(), query.response.detail.c_str());
       return false;
     }
     const auto& marker = query.response.marker;
@@ -1047,62 +1043,9 @@ class SimCollab {
   }
 
   bool readPickupAtRest(const std::string& category, Pose6& cube, std::string* label = nullptr) {
-    const bool base_found = readVisualCube(category, cube, label);
-    if (!detect_pickup_wrist_.exists() || !waitForStoppedBase()) return base_found;
-    const Pose6 parked = poseOf(robot_);
-    std::string reason;
-    if (parked.ok && (std::abs(parked.roll) > 0.03 || std::abs(parked.pitch) > 0.03)) {
-      status("pickup wrist: keeping travel pose; base tilt exceeds observation envelope");
-      return base_found;
-    }
-    if (!parked.ok || !clearBaseMotion(parked, 0, 0, nullptr, &reason, 0.04)) {
-      status("pickup wrist: keeping travel pose; observation reserve unavailable: " + reason);
-      return base_found;
-    }
-    const std::vector<std::vector<double>> stages = {
-        {0, -0.20, 0, 0, 0}, {0, -0.20, -0.10, 0, 0},
-        {0, -0.20, -0.10, 2.60, 0}, {0, 0, -0.10, 2.60, 0}};
-    status("pickup wrist: base stopped; moving through reserved observation sweep");
-    size_t completed = 0;
-    bool positioned = true;
-    for (; completed < stages.size(); ++completed) {
-      const double duration = completed == 2 ? 2.4 : 0.8;
-      if (!observationArm(stages[completed], duration)) {
-        ++completed;  // Retrace the partly completed segment as well.
-        positioned = false;
-        break;
-      }
-    }
-    Pose6 wrist_cube;
-    std::string wrist_label;
-    const bool wrist_found = positioned && waitForStoppedBase() &&
-                             readVisualCube(category, wrist_cube, &wrist_label, true);
-    bool folded = true;
-    while (completed > 0) {
-      --completed;
-      const auto& previous = completed == 0 ? travel_pose_ : stages[completed - 1];
-      if (!observationArm(previous, completed == 2 ? 2.4 : 0.8)) {
-        folded = false;
-        break;  // Never navigate with an unconfirmed arm transition.
-      }
-    }
-    if (!folded) {
-      status("pickup wrist: arm did not return; navigation stopped");
-      observation_motion_failed_ = true;
-      return false;
-    }
-    if (wrist_found && base_found && std::hypot(cube.x - wrist_cube.x, cube.y - wrist_cube.y) > 0.05) {
-      status("pickup wrist: position disagrees with base camera; rejecting this viewpoint");
-      return false;
-    }
-    if (wrist_found) {
-      cube = wrist_cube;
-      if (label) *label = wrist_label;
-      status("pickup wrist: printed label confirmed with wrist RGB-D; arm returned to travel pose");
-      return true;
-    }
-    status("pickup wrist: label not confirmed; retaining base camera result");
-    return base_found;
+    // User decision B: only the base RGB-D OCR participates in task decisions.
+    // Wrist raw RGB/depth remain available for the human RViz displays.
+    return readVisualCube(category, cube, label);
   }
 
   bool discoverPickup(const std::string& category, Pose6& cube) {
@@ -2290,7 +2233,7 @@ class SimCollab {
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
-  ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_pickup_wrist_, detect_warehouse_;
+  ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;

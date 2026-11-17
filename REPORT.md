@@ -1,5 +1,14 @@
 # v16 基线与 v17 仓库入口卡死兜底验收
 
+## 2026-11-18 本轮裁定与验收（优先于下文历史口径）
+
+- 决策 A 已落地：**用户裁定：仅约束协同节点**。`sim_collab_node.cpp` 只允许下发 1.30/0.76；受保护 `grasp_attach.py` 在附着时自行发布 0.60 是既有行为，不算违规，也未修改。实测系统命令序列 **[1.30, 0.76, 0.60, 0.76, 1.30]** 原样保留。原始记录：`/home/ucar/gazebo_evidence/parking-resume-20261116/random2-v17-r1.bKFK0D/Food/events.jsonl`（归档可恢复），同目录 `result.json` 的 `gripper_commands` 也完整保留。
+- 决策 B 已落地：腕部 OCR **不采用**，4 次实际 RGB-D 查询 0 确认，根因未定位。本轮结案，退出全部自动任务判定及验收项；底盘相机 OCR 是唯一视觉判据。腕部原始 RGB/深度保留供 RViz 人工观察。现场：`/home/ucar/gazebo_evidence/parking-resume-20261116/camera-v22-food.HYA3CX/wrist-ocr-incident.json`。
+- 本轮开始前窗口固定为 **13/17 = 76.47%**，4 次失败全部计入分母。以下历史章节中的旧统计保留其时间范围，不能替代此口径。
+- 工程卫生 `v24`：2310 个跟踪文件里 2031 个是构建产物，已执行 `git rm -r --cached build`；磁盘文件保留。新增 `.gitignore` 排除 build/devel/install、备份、证据归档及临时日志。之后提交逐一检查暂存文件。
+
+本轮新增验收与计时正在进行；未形成结果的项目均为未验证，不提前计作通过。
+
 日期：2026-11-17。工作空间 `/home/ucar/gazebo_ws`，VM 本机 `ucar`。
 
 ## 2026-11-18 追加：相机显示与腕部观察验证（覆盖历史统计口径）

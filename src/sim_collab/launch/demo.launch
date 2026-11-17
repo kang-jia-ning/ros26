@@ -17,13 +17,6 @@
   <node name="pickup_vision" pkg="sim_collab" type="pickup_vision.py" output="screen">
     <param name="backend" value="$(arg pickup_backend)"/>
   </node>
-  <node name="wrist_pickup_vision" pkg="sim_collab" type="pickup_vision.py" output="screen">
-    <param name="backend" value="$(arg pickup_backend)"/>
-    <param name="camera_namespace" value="/depth_camera"/>
-    <param name="horizontal_fov" value="1.288"/>
-    <param name="max_pair_skew" value="0.001"/>
-    <param name="service_name" value="/sim_collab/detect_pickup_wrist"/>
-  </node>
 
   <node name="sim_collab" pkg="sim_collab" type="sim_collab_node" output="screen">
     <param name="robot_model" value="car3"/>
