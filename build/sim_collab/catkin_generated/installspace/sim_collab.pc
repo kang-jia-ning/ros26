@@ -1,8 +1,0 @@
-prefix=/home/ucar/gazebo_ws/install
-
-Name: sim_collab
-Description: Description of sim_collab
-Version: 0.2.0
-Cflags: -I${prefix}/include
-Libs: -L${prefix}/lib -lcollab_local_planner
-Requires: geometry_msgs message_runtime
