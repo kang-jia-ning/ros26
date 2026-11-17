@@ -51,6 +51,10 @@ for run in runs:
             pre, post = run/'protected-pre.sha256', run/'protected-post.sha256'
             process_file = run/'process-exit.json'
             process = json.loads(process_file.read_text()) if process_file.exists() else {}
+            launch_log = run/'launch.log'
+            shutdown_issues = [line for line in launch_log.read_text(errors='replace').splitlines()
+                               if 'escalating to SIG' in line or
+                               'Controller Spawner error while taking down controllers' in line] if launch_log.exists() else []
             manifest = run/'protected-files.sha256'
             def hash_records(path):
                 return dict((line.split(maxsplit=1)[1].lstrip('*'), line.split(maxsplit=1)[0])
@@ -61,7 +65,8 @@ for run in runs:
                 'protected_hashes_equal': bool(pre.exists() and post.exists() and
                     manifest.exists() and pre.read_bytes() == post.read_bytes() and
                     hash_records(pre) == hash_records(manifest)),
-                'clean_process_exit': process.get('clean_exit_verified') is True,
+                'clean_process_exit': process.get('clean_exit_verified') is True and
+                    launch_log.exists() and not shutdown_issues,
                 'run_exit_zero': (run/'run-exit-code.txt').exists() and
                     (run/'run-exit-code.txt').read_text().strip() == '0',
             }

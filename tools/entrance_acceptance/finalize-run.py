@@ -86,7 +86,13 @@ while time.monotonic() < deadline and belonging():
     time.sleep(0.2)
 report['remaining_processes'] = belonging()
 report['finished_wall'] = time.time()
-report['clean_exit_verified'] = not report['remaining_processes'] and not report['ownership_errors']
+launch_log = run / 'launch.log'
+report['shutdown_issues'] = [line for line in launch_log.read_text(errors='replace').splitlines()
+                            if 'escalating to SIG' in line or
+                            'Controller Spawner error while taking down controllers' in line] if launch_log.exists() else []
+report['no_remaining_processes_verified'] = not report['remaining_processes'] and not report['ownership_errors']
+report['clean_exit_verified'] = (report['no_remaining_processes_verified'] and
+                                 launch_log.exists() and not report['shutdown_issues'])
 (run / 'process-exit.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
 print(json.dumps(report, ensure_ascii=False, indent=2))
 sys.exit(0 if report['clean_exit_verified'] else 91)
