@@ -51,14 +51,16 @@ for run in runs:
             pre, post = run/'protected-pre.sha256', run/'protected-post.sha256'
             process_file = run/'process-exit.json'
             process = json.loads(process_file.read_text()) if process_file.exists() else {}
-            hash_checks = [run/'protected-pre-check.txt', run/'protected-post-check.txt']
+            manifest = run/'protected-files.sha256'
+            def hash_records(path):
+                return dict((line.split(maxsplit=1)[1].lstrip('*'), line.split(maxsplit=1)[0])
+                            for line in path.read_text().splitlines())
             strict_evidence = {
                 'exact_done': done == ['OK|'+cat+'|'+district],
                 'exact_announce': j.get('announce') == ['仿真任务已完成，已将'+cat+'放入'+district],
                 'protected_hashes_equal': bool(pre.exists() and post.exists() and
-                    pre.read_bytes() == post.read_bytes() and
-                    all(p.exists() and p.read_text().strip() and
-                        all(line.endswith(': OK') for line in p.read_text().splitlines()) for p in hash_checks)),
+                    manifest.exists() and pre.read_bytes() == post.read_bytes() and
+                    hash_records(pre) == hash_records(manifest)),
                 'clean_process_exit': process.get('clean_exit_verified') is True,
                 'run_exit_zero': (run/'run-exit-code.txt').exists() and
                     (run/'run-exit-code.txt').read_text().strip() == '0',
