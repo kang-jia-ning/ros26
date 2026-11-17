@@ -26,13 +26,24 @@
 
 ## RViz
 
-`voice_debug.launch` 默认 `rviz:=true`，加载 `car3_nav.rviz`。右侧四个图像面板：机械臂原始画面、取货OCR输入、腕部最近成功识别帧、仓库最近成功识别帧。识别结果是带时间戳的成功帧留存，未识别前显示无图像；不能当作实时视频。地图全局路径话题已改为当前使用的 `/move_base/NavfnROS/plan`。
+`voice_debug.launch` 默认 `rviz:=true`，加载 `car3_nav.rviz`。右侧四个图像面板：机械臂原始画面、取货OCR输入、底盘取货最近成功识别帧、仓库最近成功识别帧。识别结果是带时间戳的成功帧留存，未识别前显示无图像；不能当作实时视频。腕部调试结果可手动选择`/wrist_pickup_vision/recognized_image`；本轮腕部没有确认成功，不把它放成默认成功结果。地图全局路径话题已改为当前使用的 `/move_base/NavfnROS/plan`。
 
 ## 已有证据与限制
 
 诊断目录 `/home/ucar/gazebo_evidence/camera-observation-20261118`。真实观察姿态收到32FC1中心深度.462852m，修正TF后中心点约(.40880,-.00406,.00596)m，支持地面方向正确。姿态诊断没有订单，不能计作任务通过。接触、OCR和全流程验收结论以REPORT.md为准。
 
-旧Food失败发生在抓取微调的碰撞保护阶段，未能精确复现；这次相机改动不等于已经修复该问题。底盘导航失败及grasp_attach.py既有0.60命令仍是独立遗留项。
+v22四次分段观察动作完成，底盘位移/命令均0；腕部4次查询确认0次，近处原图可见食品标签，仍不能宣称腕部OCR已通过。两次新增整项Food订单通过，靠底盘相机保留结果；最终误差.02429/.02654m，接触0。腕部未确认原因未验证。旧Food失败发生在抓取微调的碰撞保护阶段，未能精确复现；这次相机改动不等于已经修复该问题。底盘导航失败及grasp_attach.py既有0.60命令仍是独立遗留项。
+
+启动完整交互栈：
+
+```bash
+cd /home/ucar/gazebo_ws
+source /opt/ros/noetic/setup.bash
+source devel/setup.bash
+roslaunch sim_collab voice_debug.launch asr_backend:=vosk gui:=true rviz:=true
+```
+
+就绪后说“小车，把食品送到仓库”。这是启动入口，不保证所有随机布局成功；REPORT中的未通过/未验证项仍需处理。
 
 ## 官方资料
 

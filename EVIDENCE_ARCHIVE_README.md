@@ -52,5 +52,8 @@ tar -xzf /home/ucar/gazebo_evidence/raw-evidence-through-v17-20261117.tar.gz \
 `RAW_ARCHIVE_MANIFEST.json`。result/events/初始布局/哈希/结论仍直接保留。
 该回放只恢复了三位小数位置，不是用户失败现场的精确重放；通过不代表原抓取失败已修复。
 
-相机诊断见 `camera-observation-20261118`，v20单次真实语音验证见
-`parking-resume-20261116/camera-v20-food.ycaV4u`。最终判据以REPORT.md为准。
+相机诊断见 `camera-observation-20261118`，两次单次真实语音验证见
+`parking-resume-20261116/camera-v20-food.ycaV4u` / `camera-v22-food.HYA3CX`。
+每个新回放的原始数据压入自身`raw-evidence.tar.gz`，逐文件内容校验后移除已归档原件，
+成员与整体SHA256见`RAW_ARCHIVE_MANIFEST.json`；完整结果/事件/初始布局/失败现场仍直接保留。
+v22还直接保留`wrist-survey.png`、`wrist-near-food.png`供复核。最终判据以REPORT.md为准。
