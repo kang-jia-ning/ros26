@@ -26,9 +26,12 @@ def context(pid):
         stat = (p / 'stat').read_text().split(') ', 1)[1].split()
         if stat[0] == 'Z':
             return None
-        raw = (p / 'environ').read_bytes() + (p / 'cmdline').read_bytes()
+        # Every launched run process inherits ROS_LOG_DIR, PULSE_* or the
+        # dedicated audio runtime path. A path mentioned only in another
+        # terminal's tail/cat command is not proof that we own that process.
+        environment = (p / 'environ').read_bytes()
         return {'pid': pid, 'start_ticks': stat[19],
-                'owned': str(run).encode() in raw,
+                'owned': str(run).encode() in environment,
                 'cmd': (p / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')}
     except (FileNotFoundError, ProcessLookupError, PermissionError):
         return None
