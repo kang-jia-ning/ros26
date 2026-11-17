@@ -9,9 +9,12 @@ ROOT = Path('/home/ucar/gazebo_evidence/parking-resume-20261116')
 BASE = ['layout1-v16.bO44yG', 'random1-v16.OmRJOO', 'random2-v16.iT0MOM', 'random3-v16.Q5NfUd']
 patterns = ['random2b.*', 'random2-v17-r[123].*', 'random4-v17.*', 'random5-v17.*',
             'user-v18-repro.*', 'camera-v*-food.*']
+strict_patterns = ['random2-v27-r[123].*', 'random4-v27.*', 'random5-v27.*']
 runs = [ROOT / name for name in BASE]
 for pattern in patterns:
     runs += sorted(p for p in ROOT.glob(pattern) if p.is_dir())
+strict_runs = {p for pattern in strict_patterns for p in ROOT.glob(pattern) if p.is_dir()}
+runs += sorted(strict_runs)
 prior_path=ROOT/'acceptance.json'
 prior={r['source']:r for r in json.loads(prior_path.read_text())} if prior_path.exists() else {}
 rows = []
@@ -42,6 +45,25 @@ for run in runs:
         departure = next((e for e in statuses if e['value'] == 'warehouse exit: base clear of the placement pose'), None)
         done = j.get('done', [])
         passed = bool(done and done[-1].startswith('OK|') and error is not None and error <= .25 and settled.get('verified') and contacts.get('covers_task') and contact_count == 0 and ocr and j.get('warehouse_nav') and ocr['t'] < j['warehouse_nav']['t'] and departure)
+        strict_evidence = {}
+        if run in strict_runs:
+            district = {'Food':'食品区', 'Daily_Necessities':'日用品区', 'Electronics':'电子产品区'}[cat]
+            pre, post = run/'protected-pre.sha256', run/'protected-post.sha256'
+            process_file = run/'process-exit.json'
+            process = json.loads(process_file.read_text()) if process_file.exists() else {}
+            hash_checks = [run/'protected-pre-check.txt', run/'protected-post-check.txt']
+            strict_evidence = {
+                'exact_done': done == ['OK|'+cat+'|'+district],
+                'exact_announce': j.get('announce') == ['仿真任务已完成，已将'+cat+'放入'+district],
+                'protected_hashes_equal': bool(pre.exists() and post.exists() and
+                    pre.read_bytes() == post.read_bytes() and
+                    all(p.exists() and p.read_text().strip() and
+                        all(line.endswith(': OK') for line in p.read_text().splitlines()) for p in hash_checks)),
+                'clean_process_exit': process.get('clean_exit_verified') is True,
+                'run_exit_zero': (run/'run-exit-code.txt').exists() and
+                    (run/'run-exit-code.txt').read_text().strip() == '0',
+            }
+            passed = passed and j.get('ready') == [cat] and all(strict_evidence.values())
         rows.append({'layout':run.name.rsplit('.', 1)[0], 'category':cat, 'done':done, 'passed':passed,
                      'ocr_centre':centre, 'landing_xyz':landing, 'landing_error_m':error,
                      'contact_count':contact_count, 'contacts_covered':contacts.get('covers_task'),
@@ -49,7 +71,8 @@ for run in runs:
                      'recovery_statuses':[e for e in statuses if 'warehouse entrance' in e['value'] or 'STALLED' in e['value']],
                      'departure':departure, 'task_sim_s':j.get('task_sim_s'), 'task_wall_s':j.get('task_wall_s'),
                      'source':str(source), 'initial_layout':str(run/'initial-layout.json'),
-                     'implementation_manifest':str(run/'implementation.sha256'), 'start':j['start'], 'end':j['end']})
+                     'implementation_manifest':str(run/'implementation.sha256'), 'start':j['start'], 'end':j['end'],
+                     **({'strict_evidence':strict_evidence, 'timing':str(source.parent/'timing.json')} if run in strict_runs else {})})
 # The user's real failure predates our observer; keep it in the denominator.
 # Do not manufacture contact or placement evidence absent from that log.
 user_log = ROOT.parent/'pickup-resume-20261117/user-failure-v18/rosout.log'
@@ -66,7 +89,7 @@ if user_log.exists():
                      'initial_layout':None, 'implementation_manifest':None,
                      'start':None, 'end':{'t':float(terminal.group(1)), 'value':'FAIL|Food'}})
 (ROOT/'acceptance.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2)+'\n')
-columns = ['layout','category','passed','landing_error_m','contact_count','contacts_covered','recovery_attempts','task_sim_s','source']
+columns = ['layout','category','passed','landing_error_m','contact_count','contacts_covered','recovery_attempts','task_sim_s','task_wall_s','source']
 with (ROOT/'acceptance.csv').open('w') as f:
     w=csv.DictWriter(f, fieldnames=columns, extrasaction='ignore');w.writeheader();w.writerows(rows)
 passed=sum(row['passed'] for row in rows)
