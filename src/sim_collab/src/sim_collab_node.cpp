@@ -182,7 +182,11 @@ class SimCollab {
       const double age = (now - msg->header.stamp).toSec();
       bool bounded = observation_target_.size() == 5 && arm_pos.size() == 5 &&
                      !msg->header.stamp.isZero() && age >= 0 && age <= 0.15;
-      const double limits[] = {0.04, 0.06, 0.16, 0.13, 0.02};
+      // The bent-elbow command has a different physical feedback envelope
+      // from the zero travel pose. Keep the travel confirmation at 0.16.
+      const double elbow_limit = observation_target_.size() == 5 &&
+          std::abs(observation_target_[2]) > 0.05 ? 0.24 : 0.16;
+      const double limits[] = {0.04, 0.06, elbow_limit, 0.13, 0.02};
       for (size_t i = 0; bounded && i < 5; ++i)
         bounded = std::isfinite(arm_pos[i]) &&
                   std::abs(wrapAngle(arm_pos[i] - observation_target_[i])) <= limits[i];
@@ -990,6 +994,19 @@ class SimCollab {
   // around the existing collision check for the observed joint oscillation.
   // Every navigation request is made after the reverse sequence has finished.
   bool observationArm(const std::vector<double>& target, double duration) {
+    auto reserve_available = [this]() {
+      const Pose6 base = poseOf(robot_);
+      return base.ok && std::abs(base.roll) <= 0.03 && std::abs(base.pitch) <= 0.03 &&
+             clearBaseMotion(base, 0, 0, nullptr, nullptr, 0.04);
+    };
+    if (!reserve_available()) {
+      status("pickup wrist: stage blocked by observation reserve or base tilt");
+      return false;
+    }
+    std::ostringstream stage;
+    stage << "pickup wrist: stage target";
+    for (double value : target) stage << " " << value;
+    status(stage.str());
     {
       std::lock_guard<std::mutex> guard(joint_mtx_);
       observation_target_ = target;
@@ -1001,6 +1018,11 @@ class SimCollab {
     ros::WallRate rate(20);
     while (ros::ok() && ros::WallTime::now() < deadline) {
       stopBase();
+      if (!reserve_available()) {
+        arm_pub_.publish(trajectory_msgs::JointTrajectory());  // Controller holds current joints.
+        status("pickup wrist: observation reserve lost; arm trajectory held");
+        return false;
+      }
       if ((ros::Time::now() - start).toSec() >= duration + 0.4) {
         std::lock_guard<std::mutex> guard(joint_mtx_);
         // This confirms bounded feedback, not zero joint velocity. The original
@@ -1011,6 +1033,16 @@ class SimCollab {
       }
       rate.sleep();
     }
+    arm_pub_.publish(trajectory_msgs::JointTrajectory());
+    std::ostringstream failed;
+    failed << "pickup wrist: stage feedback did not remain within bounds for 0.5 s; target";
+    for (double value : target) failed << " " << value;
+    {
+      std::lock_guard<std::mutex> guard(joint_mtx_);
+      failed << "; measured";
+      for (double value : joint_pos_) failed << " " << wrapAngle(value);
+    }
+    status(failed.str());
     return false;
   }
 
