@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 ROOT = Path('/home/ucar/gazebo_evidence/parking-resume-20261116')
 BASE = ['layout1-v16.bO44yG', 'random1-v16.OmRJOO', 'random2-v16.iT0MOM', 'random3-v16.Q5NfUd']
-patterns = ['random2b.*', 'random2-v17-r[123].*', 'random4-v17.*', 'random5-v17.*']
+patterns = ['random2b.*', 'random2-v17-r[123].*', 'random4-v17.*', 'random5-v17.*',
+            'user-v18-repro.*', 'camera-v*-food.*']
 runs = [ROOT / name for name in BASE]
 for pattern in patterns:
     runs += sorted(p for p in ROOT.glob(pattern) if p.is_dir())
@@ -49,6 +50,21 @@ for run in runs:
                      'departure':departure, 'task_sim_s':j.get('task_sim_s'), 'task_wall_s':j.get('task_wall_s'),
                      'source':str(source), 'initial_layout':str(run/'initial-layout.json'),
                      'implementation_manifest':str(run/'implementation.sha256'), 'start':j['start'], 'end':j['end']})
+# The user's real failure predates our observer; keep it in the denominator.
+# Do not manufacture contact or placement evidence absent from that log.
+user_log = ROOT.parent/'pickup-resume-20261117/user-failure-v18/rosout.log'
+if user_log.exists():
+    raw = user_log.read_text(errors='replace')
+    terminal = re.search(r"([0-9.]+) INFO /voice_dispatch .*done 原文 'FAIL\|Food'", raw)
+    if terminal:
+        rows.append({'layout':'user-v18-original', 'category':'Food', 'done':['FAIL|Food'],
+                     'passed':False, 'ocr_centre':None, 'landing_xyz':None,
+                     'landing_error_m':None, 'contact_count':None, 'contacts_covered':None,
+                     'recovery_attempts':0, 'recovery_events':[], 'recovery_statuses':[],
+                     'departure':None, 'task_sim_s':None, 'task_wall_s':None,
+                     'source':str(user_log), 'source_kind':'user original ROS log; no audit result',
+                     'initial_layout':None, 'implementation_manifest':None,
+                     'start':None, 'end':{'t':float(terminal.group(1)), 'value':'FAIL|Food'}})
 (ROOT/'acceptance.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2)+'\n')
 columns = ['layout','category','passed','landing_error_m','contact_count','contacts_covered','recovery_attempts','task_sim_s','source']
 with (ROOT/'acceptance.csv').open('w') as f:
@@ -57,4 +73,5 @@ passed=sum(row['passed'] for row in rows)
 print(json.dumps({'attempts':len(rows),'passed':passed,'rate':passed/len(rows) if rows else None,'failed':[{'layout':r['layout'],'category':r['category'],'done':r['done']} for r in rows if not r['passed']]}, ensure_ascii=False, indent=2))
 for row in rows:
     err = f"{row['landing_error_m']:.5f}" if row['landing_error_m'] is not None else '未完成'
-    print(f"| {row['layout']} | {row['category']} | {'通过' if row['passed'] else '失败'} | {err} | {row['contact_count']} | {row['recovery_attempts']} |")
+    contacts = row['contact_count'] if row['contact_count'] is not None else '未验证'
+    print(f"| {row['layout']} | {row['category']} | {'通过' if row['passed'] else '失败'} | {err} | {contacts} | {row['recovery_attempts']} |")

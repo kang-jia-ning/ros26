@@ -22,6 +22,8 @@ patterns=[
  'ppocr-electronics-retest.cJw0jV/protected-files.sha256',
  'ppocr-food.S6g0SX/*.wav',
  'ppocr-daily.E4MyjP/*.wav',
+ 'ppocr-layout-one.GbOgu7/launch.log',
+ 'ppocr-layout-one.GbOgu7/*/events.jsonl',
  'parking-resume-20261116/parking-layout-one.py',
  'parking-resume-20261116/record-layout.py',
  'parking-resume-20261116/parking-capture.py',
@@ -44,4 +46,11 @@ tar -xzf /home/ucar/gazebo_evidence/raw-evidence-through-v17-20261117.tar.gz \
  parking-resume-20261116/random2-v17-r2.NPGc7G/Food/trace.jsonl
 ```
 
-当前失败即停状态：random2-v17-r2 Food的nav_pick失败。需用户确认后才能开展下一轮功能排查/修改；本轮没有自动续跑。
+2026-11-18：用户已授权继续优化。未改功能的用户近似布局回放为
+`parking-resume-20261116/user-v18-repro.e6yKcf`，其原始数据压入该目录
+`raw-evidence.tar.gz`，815文件逐一校验；成员SHA256和归档SHA256见
+`RAW_ARCHIVE_MANIFEST.json`。result/events/初始布局/哈希/结论仍直接保留。
+该回放只恢复了三位小数位置，不是用户失败现场的精确重放；通过不代表原抓取失败已修复。
+
+相机诊断见 `camera-observation-20261118`，v20单次真实语音验证见
+`parking-resume-20261116/camera-v20-food.ycaV4u`。最终判据以REPORT.md为准。
