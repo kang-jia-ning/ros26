@@ -88,6 +88,9 @@ if [[ "$layout" == one ]]; then
 elif [[ "$layout" == recorded:* ]]; then
  python3 /home/ucar/gazebo_evidence/parking-resume-20261116/parking-layout-one.py --run-dir "$r" --layout-json "${layout#recorded:}" | tee "$r/layout-fixture.log"
 fi
+if [[ -n "${INITIAL_ROBOT_POSE:-}" ]]; then
+ python3 "$script_dir/initial-robot-pose.py" "$r" "$INITIAL_ROBOT_POSE"
+fi
 python3 /home/ucar/gazebo_evidence/parking-resume-20261116/record-layout.py "$r"
 setsid python3 -u /home/ucar/gazebo_evidence/parking-resume-20261116/parking-capture.py --dir "$r/parking-capture" --seconds 3600 </dev/null >"$r/parking-capture.log" 2>&1 &
 echo "$!" >"$r/parking-capture.pid"
