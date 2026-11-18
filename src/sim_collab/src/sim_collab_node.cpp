@@ -1481,20 +1481,88 @@ class SimCollab {
     return true;
   }
 
+  bool checkedTurnForEntranceReverse(double target) {
+    const Pose6 initial = poseOf(robot_);
+    const ros::Time deadline = ros::Time::now() + ros::Duration(12.0);
+    const ros::WallTime wall_deadline = ros::WallTime::now() + ros::WallDuration(30.0);
+    ros::Rate rate(20.0);
+    while (ros::ok() && ros::Time::now() < deadline && ros::WallTime::now() < wall_deadline) {
+      const Pose6 base = poseOf(robot_);
+      geometry_msgs::Point tcp;
+      if (!base.ok || !std::isfinite(base.yaw) ||
+          std::hypot(base.x-initial.x, base.y-initial.y) > 0.015 ||
+          !linkPose(robot_ + "::tcp_link", tcp)) break;
+      const double turn = wrapAngle(target-base.yaw);
+      const int samples = std::max(1, static_cast<int>(std::ceil(std::abs(turn)/0.025)));
+      for (int i=0; i<=samples; ++i) {
+        Pose6 rotated = base;
+        const double angle=turn*i/samples;
+        rotated.yaw=wrapAngle(base.yaw+angle);
+        geometry_msgs::Point rotated_tcp=tcp;
+        rotated_tcp.x=base.x+std::cos(angle)*(tcp.x-base.x)-std::sin(angle)*(tcp.y-base.y);
+        rotated_tcp.y=base.y+std::sin(angle)*(tcp.x-base.x)+std::cos(angle)*(tcp.y-base.y);
+        if (!clearBaseMotion(rotated,0,0,&rotated_tcp)) {
+          stopBase(); return false;
+        }
+      }
+      if (std::abs(turn)<0.018) return waitForStoppedBase();
+      geometry_msgs::Twist command;
+      command.angular.z=clampv(1.2*turn,-0.30,0.30);
+      cmd_pub_.publish(command);
+      rate.sleep();
+    }
+    stopBase();
+    return false;
+  }
+
   bool reverseWarehouseEntrance(int attempt, const std::string& candidate) {
     move_base_client_.cancelAllGoals();
     move_base_client_.waitForResult(ros::Duration(2.0));
     if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
-    const Pose6 start = poseOf(robot_);
+    Pose6 start = poseOf(robot_);
     geometry_msgs::Point tcp;
     if (!start.ok || !linkPose(robot_ + "::tcp_link", tcp)) return false;
-    const double dx = -0.40 * std::cos(start.yaw), dy = -0.40 * std::sin(start.yaw);
+    double dx = -0.40 * std::cos(start.yaw), dy = -0.40 * std::sin(start.yaw);
     std::string reason;
     const std::string label = "warehouse entrance: retry " + std::to_string(attempt) +
                               "/2 candidate " + candidate;
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
-      status(label + ": reverse 0.4m blocked by " + reason);
-      return false;
+      status(label + ": original reverse heading blocked by " + reason);
+      bool prepared=false;
+      // Choose a new heading only if both the full turn and the subsequent
+      // 0.4m retreat pass the unchanged body/TCP collision checks.
+      for (double offset : {0.25,-0.25,0.50,-0.50,0.75,-0.75,1.0,-1.0,1.25,-1.25}) {
+        Pose6 rotated=start;
+        rotated.yaw=wrapAngle(start.yaw+offset);
+        geometry_msgs::Point rotated_tcp=tcp;
+        rotated_tcp.x=start.x+std::cos(offset)*(tcp.x-start.x)-std::sin(offset)*(tcp.y-start.y);
+        rotated_tcp.y=start.y+std::sin(offset)*(tcp.x-start.x)+std::cos(offset)*(tcp.y-start.y);
+        const double rx=-0.4*std::cos(rotated.yaw), ry=-0.4*std::sin(rotated.yaw);
+        if (!clearBaseMotion(rotated,rx,ry,&rotated_tcp)) continue;
+        bool clear_turn=true;
+        const int steps=std::max(1,static_cast<int>(std::ceil(std::abs(offset)/0.025)));
+        for (int i=0;i<=steps;++i) {
+          Pose6 sample=start;
+          const double angle=offset*i/steps;
+          sample.yaw=wrapAngle(start.yaw+angle);
+          geometry_msgs::Point tip=tcp;
+          tip.x=start.x+std::cos(angle)*(tcp.x-start.x)-std::sin(angle)*(tcp.y-start.y);
+          tip.y=start.y+std::sin(angle)*(tcp.x-start.x)+std::cos(angle)*(tcp.y-start.y);
+          if (!clearBaseMotion(sample,0,0,&tip)) {clear_turn=false;break;}
+        }
+        if (!clear_turn) continue;
+        status(label + ": checked turn before reverse offset " + std::to_string(offset));
+        if (!checkedTurnForEntranceReverse(rotated.yaw)) return false;
+        start=poseOf(robot_);
+        if (!start.ok || !linkPose(robot_+"::tcp_link",tcp)) return false;
+        dx=-0.4*std::cos(start.yaw);dy=-0.4*std::sin(start.yaw);
+        if (!clearBaseMotion(start,dx,dy,&tcp,&reason)) return false;
+        prepared=true;break;
+      }
+      if (!prepared) {
+        status(label + ": no full safe turn and reverse corridor");
+        return false;
+      }
     }
     status(label + ": reversing 0.4m with full base/TCP sweep checks");
     const auto deadline = ros::Time::now() + ros::Duration(15.0);
