@@ -782,7 +782,12 @@ class SimCollab {
             if (watch_pickup) {
               status(label + ": STALLED 8s position diameter <0.05m; starting checked pickup recovery");
               move_base_client_.cancelGoal();
-              move_base_client_.waitForResult(ros::Duration(2.0));
+              if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
+                  !move_base_client_.getState().isDone()) {
+                stopBase();
+                status("pickup recovery: cancellation not acknowledged; stopped");
+                return false;
+              }
               stopBase();
               if (pickup_recoveries_ >= 2) {
                 status("pickup recovery: exhausted 2/2");
@@ -1099,8 +1104,9 @@ class SimCollab {
       const View* sweep = attempt == 0 ? primary : backup;
       const size_t count = attempt == 0 ? sizeof(primary) / sizeof(*primary)
                                         : sizeof(backup) / sizeof(*backup);
-      if (!canPlanTo(x, y, sweep[0].yaw) ||
-          !moveBaseTo(x, y, sweep[0].yaw, "pickup survey viewpoint", 120.0)) continue;
+      // A blocked start may have no global plan until the checked recovery
+      // creates space. Send the real goal so its commands/state are supervised.
+      if (!moveBaseTo(x, y, sweep[0].yaw, "pickup survey viewpoint", 120.0)) continue;
       Pose6 observed;
       std::string label;
       bool complete = true;
@@ -1509,6 +1515,7 @@ class SimCollab {
 
   bool validRecoveryPose(const Pose6& base) {
     return base.ok && std::isfinite(base.x) && std::isfinite(base.y) &&
+        std::isfinite(base.z) && std::isfinite(base.speed) && std::abs(base.z)<0.10 &&
         std::isfinite(base.yaw) && std::isfinite(base.roll) && std::isfinite(base.pitch) &&
         std::abs(base.roll)<0.10 && std::abs(base.pitch)<0.15;
   }
@@ -1558,10 +1565,11 @@ class SimCollab {
     const auto wall_deadline=ros::WallTime::now()+ros::WallDuration(60.0);
     bool facing=false;
     Pose6 previous=initial;
-    ros::Rate rate(20.0);
+    ros::WallRate rate(20.0);
     while (ros::ok() && ros::Time::now()<deadline && ros::WallTime::now()<wall_deadline) {
       const Pose6 base=poseOf(robot_);
       if (!validRecoveryPose(base) || std::hypot(base.x-previous.x,base.y-previous.y)>0.025 ||
+          std::abs(base.z-previous.z)>0.02 ||
           std::abs(wrapAngle(base.yaw-previous.yaw))>0.08 || graspState()=="GRASPING") break;
       previous=base;
       const double angular=wrapAngle(selected_yaw-base.yaw);
@@ -1605,7 +1613,7 @@ class SimCollab {
     const Pose6 initial = poseOf(robot_);
     const ros::Time deadline = ros::Time::now() + ros::Duration(12.0);
     const ros::WallTime wall_deadline = ros::WallTime::now() + ros::WallDuration(30.0);
-    ros::Rate rate(20.0);
+    ros::WallRate rate(20.0);
     while (ros::ok() && ros::Time::now() < deadline && ros::WallTime::now() < wall_deadline) {
       const Pose6 base = poseOf(robot_);
       geometry_msgs::Point tcp;
@@ -1637,7 +1645,8 @@ class SimCollab {
 
   bool reverseWarehouseEntrance(int attempt, const std::string& candidate) {
     move_base_client_.cancelAllGoals();
-    move_base_client_.waitForResult(ros::Duration(2.0));
+    if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
+        !move_base_client_.getState().isDone()) { stopBase(); return false; }
     if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
     Pose6 start = poseOf(robot_);
     geometry_msgs::Point tcp;
@@ -1686,7 +1695,7 @@ class SimCollab {
     }
     status(label + ": reversing 0.4m with full base/TCP sweep checks");
     const auto deadline = ros::Time::now() + ros::Duration(15.0);
-    ros::Rate rate(10.0);
+    ros::WallRate rate(10.0);
     while (ros::ok() && ros::Time::now() < deadline) {
       const Pose6 base = poseOf(robot_);
       if (!base.ok || !linkPose(robot_ + "::tcp_link", tcp) ||
