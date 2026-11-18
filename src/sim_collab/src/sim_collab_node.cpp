@@ -130,6 +130,7 @@ class SimCollab {
     task_sub_ = nh_.subscribe("/sim_collab/ready", 1, &SimCollab::taskCallback, this);
 
     make_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("move_base/make_plan");
+    recovery_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_recovery");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
@@ -733,7 +734,9 @@ class SimCollab {
     // 开阔路线全程约 2 分钟（限速 0.22 m/s + 转向），给足裕量
     bool done = false;
     entrance_stalled_ = false;
-    if (!watch_entrance) {
+    const bool watch_pickup = !watch_entrance &&
+        (label == "pickup survey viewpoint" || label == "pickup camera sweep" || label == "pick spot");
+    if (!watch_entrance && !watch_pickup) {
       done = move_base_client_.waitForResult(ros::Duration(timeout));
     } else {
       // move_base can abort after 5 s. Keep this entrance request supervised
@@ -743,8 +746,9 @@ class SimCollab {
       // while current laser/costmap data still confirm a live simulation.
       struct Sample { ros::Time time; double x, y; };
       std::deque<Sample> window;
-      const auto deadline = ros::Time::now() + ros::Duration(timeout);
+      auto deadline = ros::Time::now() + ros::Duration(timeout);
       ros::Time resend_after;
+      const double stall_seconds = watch_pickup ? 8.0 : 15.0;
       ros::Rate rate(10.0);
       while (ros::ok() && ros::Time::now() < deadline) {
         const auto now = ros::Time::now();
@@ -756,7 +760,9 @@ class SimCollab {
         const bool at_entrance = base.ok && base.x >= -1.8 && base.x <= 0.55 &&
                                   base.y >= -2.75 && base.y <= -1.30 &&
                                   std::hypot(base.x - tx, base.y - ty) > 0.12;
-        if (!at_entrance || last_cmd.isZero() || (now - last_cmd).toSec() > 6.0 ||
+        const bool supervised = watch_pickup ? base.ok && graspState() != "GRASPING" &&
+            std::hypot(base.x-tx, base.y-ty) > 0.12 : at_entrance;
+        if (!supervised || last_cmd.isZero() || (now - last_cmd).toSec() > 6.0 ||
             !freshLocalCostmap()) {
           window.clear();
         } else {
@@ -772,7 +778,27 @@ class SimCollab {
             if (std::hypot(xmax-xmin, ymax-ymin) < 0.05) break;
             window.pop_front();
           }
-          if (!window.empty() && (now - window.front().time).toSec() >= 15.0) {
+          if (!window.empty() && (now - window.front().time).toSec() >= stall_seconds) {
+            if (watch_pickup) {
+              status(label + ": STALLED 8s position diameter <0.05m; starting checked pickup recovery");
+              move_base_client_.cancelGoal();
+              move_base_client_.waitForResult(ros::Duration(2.0));
+              stopBase();
+              if (pickup_recoveries_ >= 2) {
+                status("pickup recovery: exhausted 2/2");
+                return false;
+              }
+              ++pickup_recoveries_;
+              const ros::Time recovery_start = ros::Time::now();
+              if (!recoverPickup(pickup_recoveries_)) return false;
+              deadline += ros::Time::now()-recovery_start;
+              window.clear();
+              goal.target_pose.header.stamp = ros::Time::now();
+              move_base_client_.sendGoal(goal);
+              resend_after = ros::Time::now()+ros::Duration(0.25);
+              rate.sleep();
+              continue;
+            }
             entrance_stalled_ = true;
             status(label + ": STALLED 15s position diameter <0.05m; observed cmd_vel gap <=6s and fresh scan/map");
             move_base_client_.cancelGoal();
@@ -782,7 +808,7 @@ class SimCollab {
           }
         }
         if (state.isDone()) {
-          if (!at_entrance) { done = true; break; }
+          if (!supervised) { done = true; break; }
           if (now >= resend_after) {
             goal.target_pose.header.stamp = now;
             move_base_client_.sendGoal(goal);
@@ -1481,6 +1507,100 @@ class SimCollab {
     return true;
   }
 
+  bool validRecoveryPose(const Pose6& base) {
+    return base.ok && std::isfinite(base.x) && std::isfinite(base.y) &&
+        std::isfinite(base.yaw) && std::isfinite(base.roll) && std::isfinite(base.pitch) &&
+        std::abs(base.roll)<0.10 && std::abs(base.pitch)<0.15;
+  }
+
+  bool pickupRecoveryPath(const Pose6& base, double tx, double ty, double yaw) {
+    if (!validRecoveryPose(base) || !freshLocalCostmap() || graspState()=="GRASPING") return false;
+    nav_msgs::GetPlan query;
+    query.request.start.header.frame_id=query.request.goal.header.frame_id="map";
+    query.request.start.header.stamp=query.request.goal.header.stamp=ros::Time::now();
+    query.request.start.pose.position.x=base.x;
+    query.request.start.pose.position.y=base.y;
+    query.request.start.pose.orientation.z=std::sin(base.yaw/2);
+    query.request.start.pose.orientation.w=std::cos(base.yaw/2);
+    query.request.goal.pose.position.x=tx;
+    query.request.goal.pose.position.y=ty;
+    query.request.goal.pose.orientation.z=std::sin(yaw/2);
+    query.request.goal.pose.orientation.w=std::cos(yaw/2);
+    return recovery_plan_.call(query) && !query.response.plan.poses.empty();
+  }
+
+  bool recoverPickup(int attempt) {
+    const std::string label="pickup recovery: retry "+std::to_string(attempt)+"/2";
+    if (graspState()=="GRASPING" || !waitForStoppedBase() || !waitForLocalCostmap(3.0) ||
+        !recovery_plan_.exists()) {
+      status(label+": sensing, stopped base or planning service unavailable"); return false;
+    }
+    const Pose6 initial=poseOf(robot_);
+    if (!validRecoveryPose(initial)) {status(label+": invalid pose");return false;}
+    double selected_yaw=initial.yaw, distance=0.0, target_x=0.0, target_y=0.0;
+    // Prefer the exact current heading. If that corridor is blocked, a
+    // complete checked turn can open one; never shorten the requested retreat
+    // or reduce a footprint/margin to force a blocked path through.
+    for (int heading=0;heading<=24 && distance==0.0;++heading) {
+      const double offset=heading==0 ? 0.0 : ((heading%2)?1.0:-1.0)*0.05*((heading+1)/2);
+      const double candidate=wrapAngle(initial.yaw+offset);
+      for (double length : {0.30,0.35,0.40}) {
+        const double tx=initial.x-length*std::cos(candidate),ty=initial.y-length*std::sin(candidate);
+        if (pickupRecoveryPath(initial,tx,ty,candidate)) {
+          selected_yaw=candidate;distance=length;target_x=tx;target_y=ty;break;
+        }
+      }
+    }
+    if (distance==0.0) {status(label+": no safe full 0.30-0.40m corridor; stopped");return false;}
+    status(label+": full tracker footprint turn/reverse approved; turn "+
+           std::to_string(wrapAngle(selected_yaw-initial.yaw))+"rad, reverse "+std::to_string(distance)+"m");
+    const auto deadline=ros::Time::now()+ros::Duration(20.0);
+    const auto wall_deadline=ros::WallTime::now()+ros::WallDuration(60.0);
+    bool facing=false;
+    Pose6 previous=initial;
+    ros::Rate rate(20.0);
+    while (ros::ok() && ros::Time::now()<deadline && ros::WallTime::now()<wall_deadline) {
+      const Pose6 base=poseOf(robot_);
+      if (!validRecoveryPose(base) || std::hypot(base.x-previous.x,base.y-previous.y)>0.025 ||
+          std::abs(wrapAngle(base.yaw-previous.yaw))>0.08 || graspState()=="GRASPING") break;
+      previous=base;
+      const double angular=wrapAngle(selected_yaw-base.yaw);
+      if (!facing) {
+        if (std::hypot(base.x-initial.x,base.y-initial.y)>0.015) break;
+        if (!pickupRecoveryPath(base,target_x,target_y,selected_yaw)) break;
+        if (std::abs(angular)<0.015) {
+          stopBase();facing=true;
+          // Retreat along the actual heading after the checked turn.
+          selected_yaw=base.yaw;
+          target_x=base.x-distance*std::cos(base.yaw);
+          target_y=base.y-distance*std::sin(base.yaw);
+          if (!pickupRecoveryPath(base,target_x,target_y,selected_yaw)) break;
+          status(label+": reversing along current heading, speed <=0.06m/s");
+        } else {
+          geometry_msgs::Twist cmd;cmd.angular.z=clampv(1.2*angular,-0.30,0.30);cmd_pub_.publish(cmd);
+        }
+      } else {
+        if (std::abs(angular)>0.035) break;
+        const double ex=target_x-base.x,ey=target_y-base.y;
+        const double lateral=-std::sin(selected_yaw)*ex+std::cos(selected_yaw)*ey;
+        const double longitudinal=std::cos(selected_yaw)*ex+std::sin(selected_yaw)*ey;
+        if (std::abs(lateral)>0.015 || longitudinal>0.004) break;
+        if (std::hypot(ex,ey)<0.006) {
+          if (!waitForStoppedBase()) break;
+          const Pose6 end=poseOf(robot_);
+          status(label+": reverse complete measured "+std::to_string(std::hypot(end.x-initial.x,end.y-initial.y))+"m; replanning");
+          return validRecoveryPose(end);
+        }
+        if (!pickupRecoveryPath(base,target_x,target_y,selected_yaw)) break;
+        geometry_msgs::Twist cmd;cmd.linear.x=clampv(1.2*longitudinal,-0.06,0.0);cmd_pub_.publish(cmd);
+      }
+      rate.sleep();
+    }
+    stopBase();
+    status(label+": stopped by changed obstacle/map/pose or recovery deadline");
+    return false;
+  }
+
   bool checkedTurnForEntranceReverse(double target) {
     const Pose6 initial = poseOf(robot_);
     const ros::Time deadline = ros::Time::now() + ros::Duration(12.0);
@@ -2058,6 +2178,7 @@ class SimCollab {
 
   // ---------------- main flow ----------------
   void run(std::string category) {
+    pickup_recoveries_ = 0;
     try {
       status("ready signal received: " + category);
       levelBase();
@@ -2307,7 +2428,7 @@ class SimCollab {
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
-  ros::ServiceClient get_model_, get_link_, make_plan_, detect_pickup_, detect_warehouse_;
+  ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;
@@ -2316,6 +2437,7 @@ class SimCollab {
   std::mutex mtx_;
   ros::Time last_cmd_stamp_;
   bool entrance_stalled_ = false;
+  int pickup_recoveries_ = 0;
   sensor_msgs::LaserScan::ConstPtr scan_;
   nav_msgs::OccupancyGrid::ConstPtr costmap_, walls_;
   std::atomic<bool> grasp_ready_{false};

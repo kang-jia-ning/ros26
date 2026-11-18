@@ -1,6 +1,7 @@
 #include <costmap_2d/cost_values.h>
 #include <costmap_2d/static_layer.h>
 #include <nav_core/base_local_planner.h>
+#include <nav_msgs/GetPlan.h>
 #include <pluginlib/class_list_macros.h>
 #include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
@@ -17,6 +18,8 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     costmap_ = costmap;
     ros::NodeHandle nh("~/" + name);
     nh.param("max_speed", max_speed_, 0.28);
+    recovery_check_ = nh.advertiseService("check_recovery",
+        &CollabLocalPlanner::checkRecovery, this);
   }
 
   bool setPlan(const std::vector<geometry_msgs::PoseStamped>& plan) override {
@@ -40,64 +43,11 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     const double goal_dist = std::hypot(p.x - goal.position.x, p.y - goal.position.y);
     auto* grid = costmap_->getCostmap();
     boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
-    const auto& footprint = costmap_->getRobotFootprint();
-    double front = 0, rear = 0, half_width = 0, radius = 0;
-    for (const auto& point : footprint) {
-      front = std::max(front, point.x);
-      rear = std::min(rear, point.x);
-      half_width = std::max(half_width, std::abs(point.y));
-      radius = std::max(radius, std::hypot(point.x, point.y));
-    }
-    // Only cells near the swept footprint need checking. Test occupied cells
-    // against its full area, including isolated cone returns inside the polygon.
-    costmap_2d::StaticLayer* walls = nullptr;
-    for (const auto& layer : *costmap_->getLayeredCostmap()->getPlugins()) {
-      if (auto* fixed = dynamic_cast<costmap_2d::StaticLayer*>(layer.get())) walls = fixed;
-    }
-    if (!walls) return false;
-    struct Obstacle { double x, y, reserve; };
-    std::vector<Obstacle> obstacles;
-    int x0, y0, x1, y1;
-    grid->worldToMapEnforceBounds(p.x - 0.75, p.y - 0.75, x0, y0);
-    grid->worldToMapEnforceBounds(p.x + 0.75, p.y + 0.75, x1, y1);
-    for (int my = y0; my <= y1; ++my) {
-      for (int mx = x0; mx <= x1; ++mx) {
-        if (grid->getCost(mx, my) < costmap_2d::LETHAL_OBSTACLE) continue;
-        geometry_msgs::Point cell;
-        grid->mapToWorld(mx, my, cell.x, cell.y);
-        unsigned int wx, wy;
-        bool wall = false;
-        // Laser and static grids quantize the same wall to adjacent cells.
-        const int match = std::ceil(0.075 / walls->getResolution());
-        for (int oy = -match; oy <= match && !wall; ++oy) {
-          for (int ox = -match; ox <= match && !wall; ++ox) {
-            wall = walls->worldToMap(cell.x + ox * walls->getResolution(),
-                                     cell.y + oy * walls->getResolution(), wx, wy) &&
-                   walls->getCost(wx, wy) >= costmap_2d::LETHAL_OBSTACLE;
-          }
-        }
-        // The cone's low collision base extends beyond its laser-height surface.
-        // Static wall cells already describe their ground collision geometry.
-        obstacles.push_back({cell.x, cell.y, wall ? 0.0 : 0.060});
-      }
-    }
-    const double cell_pad = 0.5 * grid->getResolution();
+    const CollisionSnapshot collision(costmap_, p.x, p.y, p.x, p.y);
+    if (!collision.valid()) return false;
+    const double cell_pad = collision.cellPad();
     auto clearance = [&](double x, double y, double angle) {
-      unsigned int mx, my;
-      if (!grid->worldToMap(x, y, mx, my) ||
-          grid->getCost(mx, my) >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE) return -1.0;
-      const double c = std::cos(angle), s = std::sin(angle);
-      double nearest = 0.15;
-      for (const auto& point : obstacles) {
-        const double ox = point.x - x, oy = point.y - y;
-        if (std::abs(ox) > radius + nearest + cell_pad + point.reserve ||
-            std::abs(oy) > radius + nearest + cell_pad + point.reserve) continue;
-        const double bx = c * ox + s * oy, by = -s * ox + c * oy;
-        const double edge = std::max(std::max(bx - front, rear - bx), std::abs(by) - half_width);
-        nearest = std::min(nearest, edge - cell_pad - point.reserve);
-        if (nearest < 0) break;
-      }
-      return nearest;
+      return collision.clearance(x, y, angle);
     };
     auto clear = [&](double x, double y, double angle) {
       return clearance(x, y, angle) >= 0;
@@ -252,9 +202,30 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         const double ty = 0.065 * std::sin(yaw + direction);
         if (swept_translation(tx, ty, yaw) < 0) continue;
         const int room = turn_room(p.x + tx, p.y + ty);
-        if (room <= current_room) continue;
+        // A useful move can reduce total left+right turn room while opening
+        // the turn actually needed by this route. Check that whole successor
+        // instead of requiring the sum of both turn directions to increase.
+        bool opens_route = false;
+        const double sx = p.x+tx, sy = p.y+ty;
+        for (auto it=candidates.rbegin(); it!=candidates.rend() && !opens_route; ++it) {
+          const double ex=(**it).x-sx, ey=(**it).y-sy;
+          const double distance=std::hypot(ex,ey);
+          if (distance<0.10) continue;
+          const double heading=std::atan2(ey,ex), turn=normalized(heading-yaw);
+          const int turns=std::max(1,static_cast<int>(std::ceil(std::abs(turn)/0.025)));
+          bool safe=true;
+          for (int i=0;i<=turns && safe;++i)
+            safe=clear(sx,sy,yaw+turn*i/turns);
+          const double length=std::min(0.15,distance);
+          const int shifts=std::max(1,static_cast<int>(std::ceil(length/cell_pad)));
+          for (int i=1;i<=shifts && safe;++i)
+            safe=clear(sx+length*ex/distance*i/shifts,sy+length*ey/distance*i/shifts,heading);
+          opens_route=safe;
+        }
+        if (room <= current_room && !opens_route) continue;
         const auto& near = best->pose.position;
-        const double score = room - 15 * std::hypot(p.x + tx - near.x, p.y + ty - near.y);
+        const double score = room + (opens_route?30.0:0.0) -
+            15 * std::hypot(p.x + tx - near.x, p.y + ty - near.y);
         if (score > best_score) {
           best_score = score;
           best_direction = direction;
@@ -307,6 +278,161 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
  private:
   static double normalized(double angle) { return std::atan2(std::sin(angle), std::cos(angle)); }
 
+  // Construct and use only while holding the master costmap mutex.  Normal
+  // tracking and the recovery preflight intentionally share these exact rules.
+  class CollisionSnapshot {
+   public:
+    CollisionSnapshot(costmap_2d::Costmap2DROS* costmap,
+                      double min_x, double min_y, double max_x, double max_y)
+        : grid_(costmap->getCostmap()), cell_pad_(0.5 * grid_->getResolution()) {
+      const auto& footprint = costmap->getRobotFootprint();
+      for (const auto& point : footprint) {
+        front_ = std::max(front_, point.x);
+        rear_ = std::min(rear_, point.x);
+        half_width_ = std::max(half_width_, std::abs(point.y));
+        radius_ = std::max(radius_, std::hypot(point.x, point.y));
+      }
+      costmap_2d::StaticLayer* walls = nullptr;
+      for (const auto& layer : *costmap->getLayeredCostmap()->getPlugins()) {
+        if (auto* fixed = dynamic_cast<costmap_2d::StaticLayer*>(layer.get())) walls = fixed;
+      }
+      if (!walls || footprint.empty() || !std::isfinite(cell_pad_) || cell_pad_ <= 0) return;
+      // Preserve the normal tracker's original 0.75 m window.  A recovery uses
+      // the union of that window along its whole path, so no later sample loses
+      // an obstacle merely because it moved away from the initial centre.
+      int x0, y0, x1, y1;
+      grid_->worldToMapEnforceBounds(min_x - 0.75, min_y - 0.75, x0, y0);
+      grid_->worldToMapEnforceBounds(max_x + 0.75, max_y + 0.75, x1, y1);
+      const double wall_resolution = walls->getResolution();
+      if (!std::isfinite(wall_resolution) || wall_resolution <= 0) return;
+      const int match = std::ceil(0.075 / wall_resolution);
+      for (int my = y0; my <= y1; ++my) {
+        for (int mx = x0; mx <= x1; ++mx) {
+          if (grid_->getCost(mx, my) < costmap_2d::LETHAL_OBSTACLE) continue;
+          geometry_msgs::Point cell;
+          grid_->mapToWorld(mx, my, cell.x, cell.y);
+          unsigned int wx, wy;
+          bool wall = false;
+          // Laser and static grids quantize the same wall to adjacent cells.
+          for (int oy = -match; oy <= match && !wall; ++oy) {
+            for (int ox = -match; ox <= match && !wall; ++ox) {
+              wall = walls->worldToMap(cell.x + ox * wall_resolution,
+                                       cell.y + oy * wall_resolution, wx, wy) &&
+                     walls->getCost(wx, wy) >= costmap_2d::LETHAL_OBSTACLE;
+            }
+          }
+          // Cone ground bases extend beyond their laser-height surfaces;
+          // keep the existing 0.060 m reserve and half-cell pad unchanged.
+          obstacles_.push_back({cell.x, cell.y, wall ? 0.0 : 0.060});
+        }
+      }
+      valid_ = true;
+    }
+
+    bool valid() const { return valid_; }
+    double cellPad() const { return cell_pad_; }
+
+    double clearance(double x, double y, double angle) const {
+      if (!valid_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(angle)) return -1.0;
+      unsigned int mx, my;
+      if (!grid_->worldToMap(x, y, mx, my) ||
+          grid_->getCost(mx, my) >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE) return -1.0;
+      const double c = std::cos(angle), s = std::sin(angle);
+      double nearest = 0.15;
+      for (const auto& point : obstacles_) {
+        const double ox = point.x - x, oy = point.y - y;
+        if (std::abs(ox) > radius_ + nearest + cell_pad_ + point.reserve ||
+            std::abs(oy) > radius_ + nearest + cell_pad_ + point.reserve) continue;
+        const double bx = c * ox + s * oy, by = -s * ox + c * oy;
+        const double edge = std::max(std::max(bx - front_, rear_ - bx),
+                                     std::abs(by) - half_width_);
+        nearest = std::min(nearest, edge - cell_pad_ - point.reserve);
+        if (nearest < 0) break;
+      }
+      return nearest;
+    }
+
+   private:
+    struct Obstacle { double x, y, reserve; };
+    costmap_2d::Costmap2D* grid_;
+    double cell_pad_;
+    double front_ = 0, rear_ = 0, half_width_ = 0, radius_ = 0;
+    std::vector<Obstacle> obstacles_;
+    bool valid_ = false;
+  };
+
+  static bool finitePose(const geometry_msgs::Pose& pose) {
+    const auto& p = pose.position;
+    const auto& q = pose.orientation;
+    const double norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
+    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) &&
+           std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z) &&
+           std::isfinite(q.w) && std::isfinite(norm) && std::abs(norm - 1.0) <= 0.01;
+  }
+
+  bool checkRecovery(nav_msgs::GetPlan::Request& request,
+                     nav_msgs::GetPlan::Response& response) {
+    response.plan.poses.clear();
+    if (!costmap_ || !costmap_->isCurrent() ||
+        !finitePose(request.start.pose) || !finitePose(request.goal.pose)) return true;
+    auto* grid = costmap_->getCostmap();
+    boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
+    geometry_msgs::PoseStamped robot;
+    if (!costmap_->isCurrent() || !costmap_->getRobotPose(robot) ||
+        !finitePose(robot.pose) || request.start.header.frame_id != robot.header.frame_id ||
+        request.goal.header.frame_id != robot.header.frame_id) return true;
+    const auto& start = request.start.pose;
+    const auto& goal = request.goal.pose;
+    const double yaw = tf2::getYaw(start.orientation);
+    const double heading = tf2::getYaw(goal.orientation);
+    if (std::hypot(start.position.x - robot.pose.position.x,
+                   start.position.y - robot.pose.position.y) > 0.02 ||
+        std::abs(normalized(yaw - tf2::getYaw(robot.pose.orientation))) > 0.04) return true;
+    const double dx = goal.position.x - start.position.x;
+    const double dy = goal.position.y - start.position.y;
+    const double back = -(std::cos(heading)*dx + std::sin(heading)*dy);
+    const double lateral = -std::sin(heading)*dx + std::cos(heading)*dy;
+    if (back < -1e-9 || back > 0.41 || std::abs(lateral) > 0.02 ||
+        std::abs(goal.position.z - start.position.z) > 0.02) return true;
+    const CollisionSnapshot collision(costmap_,
+        std::min(start.position.x, goal.position.x), std::min(start.position.y, goal.position.y),
+        std::max(start.position.x, goal.position.x), std::max(start.position.y, goal.position.y));
+    if (!collision.valid()) return true;
+    nav_msgs::Path path;
+    path.header.frame_id = robot.header.frame_id;
+    path.header.stamp = ros::Time::now();
+    const auto append = [&](double x, double y, double angle) {
+      if (collision.clearance(x, y, angle) < 0) return false;
+      geometry_msgs::PoseStamped sample;
+      sample.header = path.header;
+      sample.pose.position.x = x;
+      sample.pose.position.y = y;
+      sample.pose.position.z = start.position.z;
+      sample.pose.orientation.z = std::sin(angle/2);
+      sample.pose.orientation.w = std::cos(angle/2);
+      path.poses.push_back(sample);
+      return true;
+    };
+    // Check the present footprint, every intermediate rotation, then the full
+    // straight reverse.  Empty response means rejected; this service never
+    // publishes a command, cancels a goal or modifies planner state.
+    if (!append(start.position.x, start.position.y, yaw)) return true;
+    const double turn = normalized(heading - yaw);
+    const int turns = std::max(1, static_cast<int>(std::ceil(std::abs(turn)/0.025)));
+    for (int i = 1; i <= turns; ++i) {
+      if (!append(start.position.x, start.position.y, yaw + turn*i/turns)) return true;
+    }
+    const double distance = std::hypot(dx, dy);
+    const int translations = std::max(1, static_cast<int>(std::ceil(distance/collision.cellPad())));
+    for (int i = 1; i <= translations; ++i) {
+      if (!append(start.position.x + dx*i/translations,
+                  start.position.y + dy*i/translations, heading)) return true;
+    }
+    response.plan = path;
+    return true;
+  }
+
+  ros::ServiceServer recovery_check_;
   costmap_2d::Costmap2DROS* costmap_ = nullptr;
   std::vector<geometry_msgs::PoseStamped> plan_;
   double max_speed_ = 0.28;
