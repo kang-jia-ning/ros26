@@ -131,6 +131,8 @@ class SimCollab {
 
     make_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("move_base/make_plan");
     recovery_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_recovery");
+    forward_escape_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_forward_escape");
+    check_forward_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_forward");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
@@ -795,7 +797,7 @@ class SimCollab {
               }
               ++pickup_recoveries_;
               const ros::Time recovery_start = ros::Time::now();
-              if (!recoverPickup(pickup_recoveries_)) return false;
+              if (!recoverPickup(pickup_recoveries_,tx,ty,yaw)) return false;
               deadline += ros::Time::now()-recovery_start;
               window.clear();
               goal.target_pose.header.stamp = ros::Time::now();
@@ -1536,7 +1538,102 @@ class SimCollab {
     return recovery_plan_.call(query) && !query.response.plan.poses.empty();
   }
 
-  bool recoverPickup(int attempt) {
+  geometry_msgs::PoseStamped recoveryPoseMessage(const Pose6& pose) {
+    geometry_msgs::PoseStamped out;
+    out.header.frame_id="map";out.header.stamp=ros::Time::now();
+    out.pose.position.x=pose.x;out.pose.position.y=pose.y;
+    out.pose.orientation.z=std::sin(pose.yaw/2);out.pose.orientation.w=std::cos(pose.yaw/2);
+    return out;
+  }
+
+  bool checkForwardSegment(const Pose6& start,const Pose6& goal,bool future) {
+    nav_msgs::GetPlan query;
+    query.request.start=recoveryPoseMessage(start);query.request.goal=recoveryPoseMessage(goal);
+    query.request.tolerance=future ? 1.0 : 0.0;
+    return check_forward_.call(query) && !query.response.plan.poses.empty();
+  }
+
+  bool forwardEscapePickup(const Pose6& initial,double nav_x,double nav_y,double nav_yaw,
+                           const std::string& label) {
+    forward_escape_started_=false;
+    nav_msgs::GetPlan query;
+    query.request.start=recoveryPoseMessage(initial);
+    Pose6 nav;nav.x=nav_x;nav.y=nav_y;nav.yaw=nav_yaw;
+    query.request.goal=recoveryPoseMessage(nav);
+    if (!forward_escape_.call(query) || query.response.plan.poses.size()<2) return false;
+    std::vector<Pose6> path;
+    for (const auto& point : query.response.plan.poses) {
+      Pose6 pose;pose.ok=true;pose.x=point.pose.position.x;pose.y=point.pose.position.y;
+      const auto& q=point.pose.orientation;
+      pose.yaw=std::atan2(2*q.w*q.z,1-2*q.z*q.z);path.push_back(pose);
+    }
+    forward_escape_started_=true;
+    status(label+": checked forward escape before reverse; "+std::to_string(path.size())+" key poses");
+    const auto deadline=ros::Time::now()+ros::Duration(35.0);
+    const auto wall_deadline=ros::WallTime::now()+ros::WallDuration(90.0);
+    ros::WallRate tick(20.0);
+    Pose6 previous=initial;
+    for (size_t stage=1;stage<path.size();++stage) {
+      const bool rotation=std::hypot(path[stage].x-path[stage-1].x,path[stage].y-path[stage-1].y)<0.0001;
+      while (ros::ok() && ros::Time::now()<deadline && ros::WallTime::now()<wall_deadline) {
+        const Pose6 base=poseOf(robot_);
+        if (!validRecoveryPose(base) || !freshLocalCostmap() || graspState()=="GRASPING" ||
+            std::hypot(base.x-previous.x,base.y-previous.y)>0.025 ||
+            std::abs(base.z-previous.z)>0.02 || std::abs(wrapAngle(base.yaw-previous.yaw))>0.08) {
+          stopBase();status(label+": forward escape stopped by pose/map freshness");return false;
+        }
+        previous=base;
+        Pose6 target=path[stage];
+        if (rotation) {target.x=base.x;target.y=base.y;}
+        const double dx=target.x-base.x,dy=target.y-base.y,angle=wrapAngle(target.yaw-base.yaw);
+        if ((rotation && std::abs(angle)<0.004) || (!rotation && std::hypot(dx,dy)<0.002)) {
+          stopBase();
+          const double shift_x=base.x-path[stage].x,shift_y=base.y-path[stage].y;
+          path[stage]=base;
+          for (size_t i=stage+1;i<path.size();++i) {path[i].x+=shift_x;path[i].y+=shift_y;}
+          if (rotation && stage+1<path.size()) {
+            const double length=std::hypot(path[stage+1].x-base.x,path[stage+1].y-base.y);
+            path[stage+1].x=base.x+length*std::cos(base.yaw);
+            path[stage+1].y=base.y+length*std::sin(base.yaw);path[stage+1].yaw=base.yaw;
+          }
+          break;
+        }
+        if (!checkForwardSegment(base,target,false)) {
+          stopBase();status(label+": forward escape stopped by current segment obstacle");return false;
+        }
+        Pose6 future_start=target;
+        for (size_t i=stage+1;i<path.size();++i) {
+          if (!checkForwardSegment(future_start,path[i],true)) {
+            stopBase();status(label+": forward escape stopped by future segment obstacle");return false;
+          }
+          future_start=path[i];
+        }
+        geometry_msgs::Twist cmd;
+        if (rotation) cmd.angular.z=clampv(1.5*angle,-0.30,0.30);
+        else {
+          if (std::abs(angle)>0.02) {stopBase();return false;}
+          const double bx=std::cos(base.yaw)*dx+std::sin(base.yaw)*dy;
+          if (bx < -0.001) {stopBase();return false;}
+          cmd.linear.x=clampv(1.5*bx,0.0,0.06);
+          cmd.linear.y=clampv(1.5*(-std::sin(base.yaw)*dx+std::cos(base.yaw)*dy),-0.06,0.06);
+          const double speed=std::hypot(cmd.linear.x,cmd.linear.y);
+          if (speed>0.06) {cmd.linear.x*=0.06/speed;cmd.linear.y*=0.06/speed;}
+        }
+        cmd_pub_.publish(cmd);tick.sleep();
+      }
+      if (ros::Time::now()>=deadline || ros::WallTime::now()>=wall_deadline) {
+        stopBase();status(label+": forward escape deadline");return false;
+      }
+    }
+    stopBase();
+    if (!waitForStoppedBase()) return false;
+    const Pose6 end=poseOf(robot_);
+    status(label+": forward escape complete displacement "+
+           std::to_string(std::hypot(end.x-initial.x,end.y-initial.y))+"m; replanning");
+    return validRecoveryPose(end);
+  }
+
+  bool recoverPickup(int attempt, double nav_x, double nav_y, double nav_yaw) {
     const std::string label="pickup recovery: retry "+std::to_string(attempt)+"/2";
     if (graspState()=="GRASPING" || !waitForStoppedBase() || !waitForLocalCostmap(3.0) ||
         !recovery_plan_.exists()) {
@@ -1544,6 +1641,8 @@ class SimCollab {
     }
     const Pose6 initial=poseOf(robot_);
     if (!validRecoveryPose(initial)) {status(label+": invalid pose");return false;}
+    if (forwardEscapePickup(initial,nav_x,nav_y,nav_yaw,label)) return true;
+    if (forward_escape_started_) return false;
     double selected_yaw=initial.yaw, distance=0.0, target_x=0.0, target_y=0.0;
     // Prefer the exact current heading. If that corridor is blocked, a
     // complete checked turn can open one; never shorten the requested retreat
@@ -2437,7 +2536,7 @@ class SimCollab {
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
-  ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, detect_pickup_, detect_warehouse_;
+  ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, forward_escape_, check_forward_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;
@@ -2447,6 +2546,7 @@ class SimCollab {
   ros::Time last_cmd_stamp_;
   bool entrance_stalled_ = false;
   int pickup_recoveries_ = 0;
+  bool forward_escape_started_=false;
   sensor_msgs::LaserScan::ConstPtr scan_;
   nav_msgs::OccupancyGrid::ConstPtr costmap_, walls_;
   std::atomic<bool> grasp_ready_{false};

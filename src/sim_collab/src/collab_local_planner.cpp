@@ -20,6 +20,10 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     nh.param("max_speed", max_speed_, 0.28);
     recovery_check_ = nh.advertiseService("check_recovery",
         &CollabLocalPlanner::checkRecovery, this);
+    forward_plan_ = nh.advertiseService("plan_forward_escape",
+        &CollabLocalPlanner::planForwardEscape, this);
+    forward_check_ = nh.advertiseService("check_forward",
+        &CollabLocalPlanner::checkForward, this);
   }
 
   bool setPlan(const std::vector<geometry_msgs::PoseStamped>& plan) override {
@@ -432,6 +436,208 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
+  // Shared pose/frame guard for non-reversing local escape services.  The
+  // default mode binds the start to the actual robot; a check-only future
+  // segment may explicitly use tolerance=1.0, bounded to this local search area.
+  bool forwardRequest(const nav_msgs::GetPlan::Request& request,
+                      geometry_msgs::PoseStamped& robot, bool future_segment) {
+    if (!costmap_->isCurrent() || !finitePose(request.start.pose) ||
+        !finitePose(request.goal.pose) || !costmap_->getRobotPose(robot) ||
+        !finitePose(robot.pose) || request.start.header.frame_id != robot.header.frame_id ||
+        request.goal.header.frame_id != robot.header.frame_id) return false;
+    const double separation = std::hypot(request.start.pose.position.x - robot.pose.position.x,
+                                         request.start.pose.position.y - robot.pose.position.y);
+    if (future_segment) return separation <= 0.90;
+    return separation <= 0.02 && std::abs(normalized(
+        tf2::getYaw(request.start.pose.orientation) - tf2::getYaw(robot.pose.orientation))) <= 0.04;
+  }
+
+  static geometry_msgs::PoseStamped localPose(const std_msgs::Header& header,
+                                              double x, double y, double z, double yaw) {
+    geometry_msgs::PoseStamped sample;
+    sample.header = header;
+    sample.pose.position.x = x;
+    sample.pose.position.y = y;
+    sample.pose.position.z = z;
+    sample.pose.orientation.z = std::sin(yaw/2);
+    sample.pose.orientation.w = std::cos(yaw/2);
+    return sample;
+  }
+
+  static bool checkedTranslation(const CollisionSnapshot& collision,
+                                 double x, double y, double yaw, double dx, double dy,
+                                 double& margin) {
+    const int samples = std::max(1, static_cast<int>(std::ceil(
+        std::hypot(dx, dy)/collision.cellPad())));
+    for (int i = 0; i <= samples; ++i) {
+      const double clear = collision.clearance(x + dx*i/samples, y + dy*i/samples, yaw);
+      if (clear < 0) return false;
+      margin = std::min(margin, clear);
+    }
+    return true;
+  }
+
+  static bool checkedTurn(const CollisionSnapshot& collision,
+                          double x, double y, double yaw, double turn, double& margin) {
+    const int samples = std::max(1, static_cast<int>(std::ceil(std::abs(turn)/0.025)));
+    for (int i = 0; i <= samples; ++i) {
+      const double clear = collision.clearance(x, y, yaw + turn*i/samples);
+      if (clear < 0) return false;
+      margin = std::min(margin, clear);
+    }
+    return true;
+  }
+
+  bool checkForward(nav_msgs::GetPlan::Request& request,
+                    nav_msgs::GetPlan::Response& response) {
+    response.plan.poses.clear();
+    if (!costmap_) return true;
+    auto* grid = costmap_->getCostmap();
+    boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
+    geometry_msgs::PoseStamped robot;
+    const bool future = request.tolerance == 1.0;
+    if (!forwardRequest(request, robot, future)) return true;
+    const auto& start = request.start.pose;
+    const auto& goal = request.goal.pose;
+    const double yaw = tf2::getYaw(start.orientation);
+    const double turn = normalized(tf2::getYaw(goal.orientation) - yaw);
+    const double dx = goal.position.x - start.position.x;
+    const double dy = goal.position.y - start.position.y;
+    const double distance = std::hypot(dx, dy);
+    const double forward = std::cos(yaw)*dx + std::sin(yaw)*dy;
+    if (distance > 0.80 || std::abs(goal.position.z - start.position.z) > 0.02 ||
+        forward < -1e-9 || (distance > 1e-6 && std::abs(turn) > 0.02)) return true;
+    const CollisionSnapshot collision(costmap_,
+        std::min(start.position.x, goal.position.x), std::min(start.position.y, goal.position.y),
+        std::max(start.position.x, goal.position.x), std::max(start.position.y, goal.position.y));
+    if (!collision.valid()) return true;
+    double margin = 0.15;
+    bool safe = distance <= 1e-6 ? checkedTurn(collision, start.position.x,
+        start.position.y, yaw, turn, margin) : checkedTranslation(collision,
+        start.position.x, start.position.y, yaw, dx, dy, margin);
+    // A line stage may carry <=0.02rad heading tracking error.  Check the
+    // whole translation at both heading bounds, plus the end rotation, rather
+    // than silently treating that small angular difference as zero clearance.
+    if (safe && distance > 1e-6 && std::abs(turn) > 1e-9) {
+      safe = checkedTranslation(collision, start.position.x, start.position.y,
+          yaw + turn, dx, dy, margin) &&
+          checkedTurn(collision, goal.position.x, goal.position.y, yaw, turn, margin);
+    }
+    if (!safe) return true;
+    response.plan.header.frame_id = robot.header.frame_id;
+    response.plan.header.stamp = ros::Time::now();
+    response.plan.poses.push_back(localPose(response.plan.header, start.position.x,
+        start.position.y, start.position.z, yaw));
+    response.plan.poses.push_back(localPose(response.plan.header, goal.position.x,
+        goal.position.y, start.position.z, yaw + turn));
+    return true;
+  }
+
+  bool planForwardEscape(nav_msgs::GetPlan::Request& request,
+                         nav_msgs::GetPlan::Response& response) {
+    response.plan.poses.clear();
+    if (!costmap_) return true;
+    auto* grid = costmap_->getCostmap();
+    boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
+    geometry_msgs::PoseStamped robot;
+    if (!forwardRequest(request, robot, false)) return true;
+    const auto& start = request.start.pose;
+    const auto& goal = request.goal.pose.position;
+    const double x = start.position.x, y = start.position.y;
+    const double yaw = tf2::getYaw(start.orientation);
+    // Every endpoint is <=0.80m from start.  The same original 0.75m
+    // obstacle window around their union covers all sampled footprints.
+    const CollisionSnapshot collision(costmap_, x - 0.80, y - 0.80, x + 0.80, y + 0.80);
+    if (!collision.valid() || collision.clearance(x, y, yaw) < 0) return true;
+    double best_score = -std::numeric_limits<double>::infinity();
+    double best_sx = x, best_sy = y, best_heading = yaw, best_ex = x, best_ey = y;
+    const double goal_distance = std::hypot(goal.x - x, goal.y - y);
+    int candidates = 0;
+    const ros::WallTime began = ros::WallTime::now();
+    for (double shift : {0.0, 0.065, 0.10}) {
+      for (int direction = -6; direction <= 6; ++direction) {
+        if (shift == 0 && direction != 0) continue;
+        const double offset = direction * M_PI/12;
+        const double sx = x + shift*std::cos(yaw + offset);
+        const double sy = y + shift*std::sin(yaw + offset);
+        double shift_margin = 0.15;
+        if (!checkedTranslation(collision, x, y, yaw, sx - x, sy - y, shift_margin)) continue;
+        for (int angle = -12; angle < 12; ++angle) {
+          const double turn = angle*M_PI/12;
+          const double heading = yaw + turn;
+          double turn_margin = shift_margin;
+          if (!checkedTurn(collision, sx, sy, yaw, turn, turn_margin)) continue;
+          for (double forward : {0.25, 0.40, 0.55, 0.70}) {
+            ++candidates;
+            const double ex = sx + forward*std::cos(heading);
+            const double ey = sy + forward*std::sin(heading);
+            double margin = turn_margin;
+            if (!checkedTranslation(collision, sx, sy, heading,
+                                    ex - sx, ey - sy, margin)) continue;
+            // A route may initially go away from the navigation goal to exit
+            // a corner.  Progress is only a small scoring term, never a gate.
+            const double progress = goal_distance - std::hypot(goal.x - ex, goal.y - ey);
+            const double score = forward + 2*margin - 0.03*std::abs(turn) -
+                                 0.15*shift + 0.10*progress;
+            if (score > best_score) {
+              best_score = score;
+              best_sx = sx; best_sy = sy; best_heading = heading;
+              best_ex = ex; best_ey = ey;
+            }
+          }
+        }
+      }
+    }
+    if (!std::isfinite(best_score)) return true;
+    // Refine the best coarse topology without multiplying every shift by a
+    // dense heading lattice.  Recheck shift/turn/line from scratch each time.
+    const double refine_sx = best_sx, refine_sy = best_sy;
+    const double refine_heading = best_heading;
+    const double shift = std::hypot(refine_sx - x, refine_sy - y);
+    double shifted_margin = 0.15;
+    if (checkedTranslation(collision, x, y, yaw, refine_sx - x,
+                           refine_sy - y, shifted_margin)) {
+      for (int delta : {-2, -1, 1, 2}) {
+        const double turn = normalized(refine_heading + delta*0.05 - yaw);
+        const double heading = yaw + turn;
+        double turn_margin = shifted_margin;
+        if (!checkedTurn(collision, refine_sx, refine_sy, yaw, turn, turn_margin)) continue;
+        for (double forward : {0.25, 0.40, 0.55, 0.70}) {
+          ++candidates;
+          const double ex = refine_sx + forward*std::cos(heading);
+          const double ey = refine_sy + forward*std::sin(heading);
+          double margin = turn_margin;
+          if (!checkedTranslation(collision, refine_sx, refine_sy, heading,
+                                  ex - refine_sx, ey - refine_sy, margin)) continue;
+          const double progress = goal_distance - std::hypot(goal.x - ex, goal.y - ey);
+          const double score = forward + 2*margin - 0.03*std::abs(turn) -
+                               0.15*shift + 0.10*progress;
+          if (score > best_score) {
+            best_score = score;
+            best_sx = refine_sx; best_sy = refine_sy; best_heading = heading;
+            best_ex = ex; best_ey = ey;
+          }
+        }
+      }
+    }
+    response.plan.header.frame_id = robot.header.frame_id;
+    response.plan.header.stamp = ros::Time::now();
+    // Compact endpoints describe three separately checked primitives.  The
+    // service checked their whole sweeps, not merely these returned points.
+    response.plan.poses.push_back(localPose(response.plan.header, x, y, start.position.z, yaw));
+    if (std::hypot(best_sx - x, best_sy - y) > 1e-6)
+      response.plan.poses.push_back(localPose(response.plan.header, best_sx, best_sy,
+          start.position.z, yaw));
+    response.plan.poses.push_back(localPose(response.plan.header, best_sx, best_sy,
+        start.position.z, best_heading));
+    response.plan.poses.push_back(localPose(response.plan.header, best_ex, best_ey,
+        start.position.z, best_heading));
+    ROS_INFO("CollabLocalPlanner: checked forward escape %d candidates in %.3f wall s, score %.3f",
+             candidates, (ros::WallTime::now() - began).toSec(), best_score);
+    return true;
+  }
+
+  ros::ServiceServer forward_plan_, forward_check_;
   ros::ServiceServer recovery_check_;
   costmap_2d::Costmap2DROS* costmap_ = nullptr;
   std::vector<geometry_msgs::PoseStamped> plan_;
