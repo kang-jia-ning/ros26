@@ -738,7 +738,9 @@ class SimCollab {
     } else {
       // move_base can abort after 5 s. Keep this entrance request supervised
       // across those aborts so the measured 15 s stall window can complete.
-      // A zero Twist is still a published command; silence resets the window.
+      // A real zero Twist counts. move_base may go silent for its 5 s
+      // controller retry; preserve the window across that bounded gap only
+      // while current laser/costmap data still confirm a live simulation.
       struct Sample { ros::Time time; double x, y; };
       std::deque<Sample> window;
       const auto deadline = ros::Time::now() + ros::Duration(timeout);
@@ -754,7 +756,8 @@ class SimCollab {
         const bool at_entrance = base.ok && base.x >= -1.8 && base.x <= 0.55 &&
                                   base.y >= -2.75 && base.y <= -1.30 &&
                                   std::hypot(base.x - tx, base.y - ty) > 0.12;
-        if (!at_entrance || last_cmd.isZero() || (now - last_cmd).toSec() > 0.5) {
+        if (!at_entrance || last_cmd.isZero() || (now - last_cmd).toSec() > 6.0 ||
+            !freshLocalCostmap()) {
           window.clear();
         } else {
           window.push_back({now, base.x, base.y});
@@ -771,7 +774,7 @@ class SimCollab {
           }
           if (!window.empty() && (now - window.front().time).toSec() >= 15.0) {
             entrance_stalled_ = true;
-            status(label + ": STALLED 15s position diameter <0.05m with live cmd_vel");
+            status(label + ": STALLED 15s position diameter <0.05m; observed cmd_vel gap <=6s and fresh scan/map");
             move_base_client_.cancelGoal();
             move_base_client_.waitForResult(ros::Duration(2.0));
             stopBase();
@@ -793,7 +796,10 @@ class SimCollab {
       std::ostringstream ss2;
       ss2 << label << ": move_base " << move_base_client_.getState().toString();
       if (!done) ss2 << " (deadline reached)";
-      if (!done) move_base_client_.cancelGoal();
+      if (!done) {
+        move_base_client_.cancelGoal();
+        move_base_client_.waitForResult(ros::Duration(2.0));
+      }
       status(ss2.str());
       stopBase();
       return false;
