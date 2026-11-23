@@ -2118,21 +2118,30 @@ class SimCollab {
       if (!waitForLocalCostmap(3.0, ros::Time::now())) return false;
       const Pose6 facing_exit = poseOf(robot_);
       if (!facing_exit.ok || std::abs(wrapAngle(facing_exit.yaw - departure.yaw)) > 0.18) return false;
-      double dx = departure.distance * std::cos(facing_exit.yaw);
-      double dy = departure.distance * std::sin(facing_exit.yaw);
+      Pose6 forward_goal = facing_exit;
       std::string reason;
-      if (!clearBaseMotion(facing_exit, dx, dy, nullptr, &reason)) {
-        dx = 0.20 * std::cos(facing_exit.yaw);
-        dy = 0.20 * std::sin(facing_exit.yaw);
-        if (!clearBaseMotion(facing_exit, dx, dy)) {
-          // move_base accepts a small heading tolerance. Do not repeatedly
-          // select a nominal heading whose actual stopped corridor is blocked.
-          rejected_yaws.push_back(departure.yaw);
-          status("warehouse exit: choosing another heading after turn exposed " + reason);
-          continue;
-        }
+      const auto clear_exit = [&](double distance) {
+        const double dx = distance * std::cos(facing_exit.yaw);
+        const double dy = distance * std::sin(facing_exit.yaw);
+        forward_goal.x = facing_exit.x + dx;
+        forward_goal.y = facing_exit.y + dy;
+        // Reserve an additional local cell in front of the departure goal:
+        // closer cone returns may mark the next cell during the approach.
+        // Also test the exact padded footprint of the tracker doing the move.
+        constexpr double exit_buffer = 0.025;
+        if (!clearBaseMotion(facing_exit, dx, dy, nullptr, &reason, exit_buffer)) return false;
+        if (checkForwardSegment(facing_exit, forward_goal, false)) return true;
+        reason = "a blocked local tracker sweep";
+        return false;
+      };
+      if (!clear_exit(departure.distance) && (departure.distance <= 0.20 || !clear_exit(0.20))) {
+        // move_base accepts a small heading tolerance. Do not repeatedly
+        // select a nominal heading whose actual stopped corridor is blocked.
+        rejected_yaws.push_back(departure.yaw);
+        status("warehouse exit: choosing another heading after turn exposed " + reason);
+        continue;
       }
-      if (!moveBaseTo(facing_exit.x + dx, facing_exit.y + dy, facing_exit.yaw,
+      if (!moveBaseTo(forward_goal.x, forward_goal.y, forward_goal.yaw,
                       "warehouse exit forward", 18.0) || !waitForStoppedBase()) return false;
       status("warehouse exit: base clear of the placement pose");
       return true;
