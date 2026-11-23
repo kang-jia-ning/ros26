@@ -1,3 +1,17 @@
+# 2026-11-24 v56 布局 B 固定回放
+
+功能版本 `v56`（`0c13345`）。固定观察点在首次朝向导航前和行进中复查新鲜局部图的 0.31 m 转身区。已知致命格会阻止继续驶向该点；图外、未知格或陈旧数据不视为已确认占用，也不视为备选观察点已验证净空。保留原足迹、锥桶余量、OCR 和倒车门控。
+
+回放 v55 全新布局 B 的原始道具布置，车辆保留自然出生点，同一次启动用原 WAV 和 Vosk 接单三次。结果严格 **3/3**。单位为仿真秒 / 墙钟秒。
+
+| 品类 | 取货导航 | 找标牌 | 入库 | 停稳到夹稳 | 整单 | 落点误差 m |
+|---|---:|---:|---:|---:|---:|---:|
+| [Food](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1/Food/result.json) | 45.601 / 155.900 | 16.616 / 67.398 | 8.151 / 33.019 | 22.157 / 76.940 | 134.779 / 492.082 | 0.02202 |
+| [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1/Daily_Necessities/result.json) | 15.201 / 53.107 | 22.089 / 87.786 | 9.127 / 35.777 | 24.820 / 88.145 | 117.840 / 438.286 | 0.03985 |
+| [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1/Electronics/result.json) | 17.100 / 59.522 | 20.570 / 80.736 | 19.903 / 77.978 | 20.617 / 71.922 | 125.097 / 463.972 | 0.03207 |
+
+三单分别在 184.547、297.662、418.349 仿真秒因转身区占用取消驶往 `(1.15, -2.65)`，之后在 `(1.02, -1.91)` 附近取得所需底盘 OCR。日用品于 312.846 秒确认标牌，350.517 秒原生报 `OK`。三单均有正确原生终态与播报、同单 OCR 中心落点复算、全程接触覆盖且墙锥接触为 0。11 项保护哈希一致、进程干净退出、退出码 0。入口倒车恢复 0 次。本组只验证固定故障布局，不计入全新布局或恢复诊断。 [回放原始证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/closed-repair-v56-layoutB-summary.log)
+
 # 2026-11-24 v55 正式 random2
 
 正式候选 `v55`（`23e0706`）。三局都用同一份 random2 道具记录和自然出生点，各通过原始 Food WAV 与 Vosk 接单一次。单位为仿真秒 / 墙钟秒。
