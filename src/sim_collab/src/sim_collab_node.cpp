@@ -32,6 +32,8 @@
 #include <trajectory_msgs/JointTrajectory.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2/LinearMath/Vector3.h>
+#include <tf2/utils.h>
+#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
 #include <algorithm>
 #include <atomic>
@@ -136,6 +138,7 @@ class SimCollab {
     forward_escape_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_forward_escape");
     check_forward_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_forward");
     parking_approach_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_parking_approach");
+    parking_detour_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_parking_detour");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
@@ -2138,7 +2141,8 @@ class SimCollab {
     return false;
   }
 
-  bool finishWarehouseApproach(const Pose6& target) {
+  bool finishWarehouseApproach(const Pose6& target,
+                               const char* label = "warehouse park spot") {
     if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
     const auto deadline = ros::WallTime::now() + ros::WallDuration(40.0);
     ros::WallRate tick(20.0);
@@ -2156,7 +2160,8 @@ class SimCollab {
       turn.yaw = target.yaw;
       geometry_msgs::Twist cmd;
       if (std::abs(angle) > 0.012) {
-        if (!checkForwardSegment(base, turn, false) || !checkForwardSegment(turn, target, true)) break;
+        if (!checkForwardSegment(base, turn, false) ||
+            (distance > 0.008 && !checkForwardSegment(turn, target, true))) break;
         cmd.angular.z = clampv(1.5 * angle, -0.40, 0.40);
       } else if (distance <= 0.008) {
         return waitForStoppedBase();
@@ -2174,8 +2179,31 @@ class SimCollab {
       tick.sleep();
     }
     stopBase();
-    status("warehouse park spot: checked approach interrupted by pose, load, obstacles or deadline");
+    status(std::string(label) + ": checked approach interrupted by pose, load, obstacles or deadline");
     return false;
+  }
+
+  bool tryParkingStationDetour(const Pose6& station) {
+    // Only take over the Twist stream after move_base has relinquished it.
+    if (move_base_client_.getState() != actionlib::SimpleClientGoalState::ABORTED ||
+        !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+    const Pose6 start = poseOf(robot_);
+    if (!validRecoveryPose(start) || graspState() != "GRASPING") return false;
+    nav_msgs::GetPlan query;
+    query.request.start = recoveryPoseMessage(start);
+    query.request.goal = recoveryPoseMessage(station);
+    if (!parking_detour_.call(query) || query.response.plan.poses.size() != 3) return false;
+    status("warehouse parking detour: executing checked forward route to approach station");
+    for (const auto& waypoint : query.response.plan.poses) {
+      if (waypoint.header.frame_id != "map") return false;
+      Pose6 target;
+      target.x = waypoint.pose.position.x;
+      target.y = waypoint.pose.position.y;
+      target.yaw = tf2::getYaw(waypoint.pose.orientation);
+      if (!finishWarehouseApproach(target, "warehouse parking detour")) return false;
+    }
+    status("warehouse parking detour: reached approach station");
+    return true;
   }
 
   bool approachWarehouseParking(const Pose6& candidate) {
@@ -2195,7 +2223,11 @@ class SimCollab {
       }
       if (!canPlanTo(p.x, p.y, candidate.yaw)) continue;
       if (++tried > 2) break;
-      if (moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0) &&
+      Pose6 approach = candidate;
+      approach.x = p.x;
+      approach.y = p.y;
+      const bool reached = moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0);
+      if ((reached || (tried == 1 && tryParkingStationDetour(approach))) &&
           finishWarehouseApproach(candidate)) {
         status("warehouse park spot: reached with checked forward approach");
         return true;
@@ -2825,7 +2857,7 @@ class SimCollab {
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
   ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, forward_escape_, check_forward_;
-  ros::ServiceClient parking_approach_, detect_pickup_, detect_warehouse_;
+  ros::ServiceClient parking_approach_, parking_detour_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;

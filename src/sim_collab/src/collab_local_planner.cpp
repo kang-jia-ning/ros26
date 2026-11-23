@@ -26,6 +26,8 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         &CollabLocalPlanner::checkForward, this);
     parking_approach_ = nh.advertiseService("plan_parking_approach",
         &CollabLocalPlanner::planParkingApproach, this);
+    parking_detour_ = nh.advertiseService("plan_parking_detour",
+        &CollabLocalPlanner::planParkingDetour, this);
   }
 
   bool setPlan(const std::vector<geometry_msgs::PoseStamped>& plan) override {
@@ -634,6 +636,82 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
+  // The global path to a valid station can still demand a turn that the
+  // loaded chassis cannot make. Search for a bounded turn/forward/turn/
+  // forward/turn route to that same station, not for another placement pose.
+  bool planParkingDetour(nav_msgs::GetPlan::Request& request,
+                         nav_msgs::GetPlan::Response& response) {
+    response.plan.poses.clear();
+    if (!costmap_) return true;
+    auto* grid = costmap_->getCostmap();
+    boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
+    geometry_msgs::PoseStamped robot;
+    if (!forwardRequest(request, robot, false)) return true;
+    const auto& p = request.start.pose.position;
+    const auto& g = request.goal.pose.position;
+    const double yaw = tf2::getYaw(request.start.pose.orientation);
+    const double goal_yaw = tf2::getYaw(request.goal.pose.orientation);
+    if (std::hypot(g.x - p.x, g.y - p.y) > 0.80) return true;
+    constexpr double reach = 0.42;
+    const CollisionSnapshot collision(costmap_, std::min(p.x - reach, g.x),
+        std::min(p.y - reach, g.y), std::max(p.x + reach, g.x), std::max(p.y + reach, g.y));
+    if (!collision.valid()) return true;
+    // Each intermediate stop uses the checked approach's 8 mm position
+    // tolerance, not move_base's 22 mm goal tolerance. Keep the same padded
+    // footprint, cell checks, wall classification and 60 mm cone reserve.
+    constexpr double stop_margin = 0.008;
+    const auto line = [&](double x, double y, double h, double dx, double dy, double& margin) {
+      for (double angle : {h, h - 0.012, h + 0.012}) {
+        if (dx*std::cos(angle) + dy*std::sin(angle) < 0 ||
+            !checkedTranslation(collision, x, y, angle, dx, dy, margin) || margin < stop_margin)
+          return false;
+      }
+      return true;
+    };
+    double score = std::numeric_limits<double>::infinity();
+    double best_x = 0, best_y = 0, best_first = 0, best_second = 0, best_margin = 0;
+    for (int step = -27; step <= 27; ++step) {
+      const double turn = step * 0.075;
+      const double first = yaw + turn;
+      double turn_margin = 0.15;
+      if (!checkedTurn(collision, p.x, p.y, yaw, turn, turn_margin) || turn_margin < stop_margin)
+        continue;
+      for (double length : {0.18, 0.22, 0.26, 0.30, 0.34, 0.38, reach}) {
+        const double dx = length * std::cos(first), dy = length * std::sin(first);
+        const double x = p.x + dx, y = p.y + dy;
+        const double gx = g.x - x, gy = g.y - y, second_length = std::hypot(gx, gy);
+        if (second_length < 0.08 || second_length > 0.80) continue;
+        double first_margin = turn_margin;
+        if (!line(p.x, p.y, first, dx, dy, first_margin)) continue;
+        const double bearing = std::atan2(gy, gx);
+        for (double second : {goal_yaw, bearing, bearing + M_PI/6, bearing - M_PI/6}) {
+          const double middle_turn = normalized(second - first);
+          const double finish_turn = normalized(goal_yaw - second);
+          double margin = first_margin;
+          if (!checkedTurn(collision, x, y, first, middle_turn, margin) || margin < stop_margin ||
+              !line(x, y, second, gx, gy, margin) ||
+              !checkedTurn(collision, g.x, g.y, second, finish_turn, margin) || margin < stop_margin)
+            continue;
+          const double cost = length + second_length - 2.0*margin +
+                              0.04*(std::abs(turn) + std::abs(middle_turn) + std::abs(finish_turn));
+          if (cost >= score) continue;
+          score = cost;
+          best_x = x; best_y = y; best_first = first; best_second = second; best_margin = margin;
+        }
+      }
+    }
+    if (!std::isfinite(score)) return true;
+    auto& path = response.plan;
+    path.header.frame_id = robot.header.frame_id;
+    path.header.stamp = ros::Time::now();
+    path.poses.push_back(localPose(path.header, best_x, best_y, p.z, best_first));
+    path.poses.push_back(localPose(path.header, g.x, g.y, p.z, best_second));
+    path.poses.push_back(localPose(path.header, g.x, g.y, p.z, goal_yaw));
+    ROS_INFO("Parking detour via (%.3f, %.3f), headings %.3f / %.3f, surveyed clearance %.3f m",
+             best_x, best_y, best_first, best_second, best_margin);
+    return true;
+  }
+
   bool planForwardEscape(nav_msgs::GetPlan::Request& request,
                          nav_msgs::GetPlan::Response& response) {
     response.plan.poses.clear();
@@ -738,7 +816,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
-  ros::ServiceServer forward_plan_, forward_check_, parking_approach_;
+  ros::ServiceServer forward_plan_, forward_check_, parking_approach_, parking_detour_;
   ros::ServiceServer recovery_check_;
   costmap_2d::Costmap2DROS* costmap_ = nullptr;
   std::vector<geometry_msgs::PoseStamped> plan_;
