@@ -1,8 +1,14 @@
-# 2026-11-24 v59 驶离净空修复：回放验收进行中
+# 2026-11-24 v60：在进站前检查绕行
+
+[v59 六帧复算](/home/ucar/gazebo_evidence/round33-20261118/v59-layoutA-parking-forensics/detour.json)显示，202.679 秒观察位姿至首个站位的折线路径最低额外净空约 0.0134 m；203.691 秒仍有约 0.0239 m。到 225.902 秒，车已卡在 `(1.05116,-2.08369,-1.53642)`，原有限搜索无候选。v60（`1541117`）把同一局部绕行移至首次站位目标派发前，仅在直接进站的转向／直线／对正未通过原门控且存在完整绕行路径时执行；否则保留正常 `move_base`。原足迹、锥桶余量、逐段在线检查与非倒车约束不变。v59 的驶离检查保留。
+
+[构建](/home/ucar/gazebo_evidence/round33-20261118/v60-build.log)通过。[串行驱动](/home/ucar/gazebo_evidence/round33-20261118/v60-gated-series.log)已从布局 A 开始；仅在 A、B 各自严格 3/3 后启动同版正式验收。源码与正式验收脚本在序列期间冻结。
+
+# 2026-11-24 v59 固定布局 A：仍卡在驶离之前
 
 候选 `v59`（`b91cd82`）在车辆实际转向并停稳后，才对量得的驶离直线同时调用协同节点扫掠（增加一个 0.025 m 局部栅格的保留量）和局部跟踪器的原足迹扫掠。任一不通过则考虑原有其他方向；保留最低 0.20 m 目标长度、原停车角度阈值和原导航完成判据，不倒车。
 
-[四帧复算](/home/ucar/gazebo_evidence/round33-20261118/v58-layoutA-exit-forensics/exit-clearance.json)中旧方向都未通过新双重检查，−0.785 rad 备选方向的 0.27 m 直线扫掠约有 0.085 m 跟踪器净空，已转到旧方向的姿态向它原地转向也通过离线扫掠。这不替代在线复检。[本地编译](/home/ucar/gazebo_evidence/round33-20261118/v59-build.log)已通过；[串行运行日志](/home/ucar/gazebo_evidence/round33-20261118/v59-gated-series.log)以 A、B 各 3/3 严格回放作为正式验收的门控。没有终态或整场退出证据的任务暂不计入任何通过率。
+[四帧复算](/home/ucar/gazebo_evidence/round33-20261118/v58-layoutA-exit-forensics/exit-clearance.json)中旧方向都未通过新双重检查，−0.785 rad 备选方向的 0.27 m 直线扫掠约有 0.085 m 跟踪器净空，已转到旧方向的姿态向它原地转向也通过离线扫掠。这不替代在线复检。[本地编译](/home/ucar/gazebo_evidence/round33-20261118/v59-build.log)已通过；[串行运行日志](/home/ucar/gazebo_evidence/round33-20261118/v59-gated-series.log)以 A、B 各 3/3 严格回放作为正式验收的门控。Food 在 203.066 秒确认食品标牌，首个停车站位请求于 225.880 秒中止，252.711 秒原生 `FAIL|Food|nav_warehouse`。整单 159.871 仿真秒，墙锥接触 0，保护哈希一致并干净退出；严格 **0/1**，无落点，驶离修复没有走到。按门控未执行另两单、布局 B 和正式序列。 [v59 原始审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v59-layoutA.M4iAFq/Food/audit.log)
 
 # 2026-11-24 v58 布局 A 固定回放：Food 完成，日用品驶离失败
 
