@@ -2344,10 +2344,12 @@ class SimCollab {
                                  std::abs(world.z() - desired_dz) > 0.004;
       if (adjust_height && now >= next_joint_update) {
         stopBase();
-        // Faster descent is safe while the fingertips are still well above the cube.
+        // Use an intermediate step while the measured TCP is centred and
+        // at least 4 cm above the cube. Near capture keep the fine steps.
         const bool high_descent = world.z() < -0.065 && world.z() < desired_dz;
-        const double delta = clampv((desired_dz - world.z()) / 0.40,
-                                    -0.012, high_descent ? 0.034 : 0.016);
+        const bool centred_descent = planar <= 0.014 && world.z() < -0.040;
+        const double descent_step = high_descent ? 0.034 : centred_descent ? 0.028 : 0.016;
+        const double delta = clampv((desired_dz - world.z()) / 0.40, -0.012, descent_step);
         const double shoulder = clampv(arm_pose[1] + delta, approach_pose_[1], 1.73);
         if (std::abs(shoulder - arm_pose[1]) < 0.0005) break;
         arm_pose[1] = shoulder;
