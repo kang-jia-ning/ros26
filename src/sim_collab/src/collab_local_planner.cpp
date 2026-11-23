@@ -280,9 +280,13 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     const double direction = target.bearing(yaw);
     // Speed drops when clearance or verified path length is short. Sideways
     // correction stays slow at tight corners where turning is infeasible.
+    const bool forward_tracking = std::abs(direction) <= 0.8;
     const double speed_limit = std::abs(direction) > 1.30 ? 0.06 :
-                               std::abs(direction) > 0.8 ? 0.13 : max_speed_;
-    const double speed = std::min({speed_limit, 0.135 + 3.0 * target.margin, 1.8 * target.distance()});
+                               forward_tracking ? max_speed_ : 0.13;
+    const double clearance_speed = (0.135 + 3.0 * target.margin) * (forward_tracking ? 1.45 : 1.0);
+    // Over PoseDrive's 0.5 s hold, the unsteered command stays within
+    // the checked line to the target. Steering has its own full arc check.
+    const double speed = std::min({speed_limit, clearance_speed, 1.8 * target.distance()});
     cmd.linear.x = std::max(0.0, speed * std::cos(direction));
     cmd.linear.y = speed * std::sin(direction);
     if (goal_dist > 0.14 && std::abs(direction) > 0.12 && std::abs(direction) <= 0.90) {
