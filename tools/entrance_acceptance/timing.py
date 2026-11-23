@@ -28,7 +28,8 @@ def summarize(task):
         'clock_basis': 'event.t = ROS simulation; event.wall = time.monotonic seconds',
         'segments_do_not_sum_to_whole': True,
         'pickup_navigation': span(nav_start, first('pickup survey viewpoint: move_base 到位')),
-        'find_warehouse_sign': span(first('warehouse OCR viewpoint: move_base goal'), result.get('ocr')),
+        'find_warehouse_sign': span(first('warehouse sign search: started') or
+                                    first('warehouse OCR viewpoint: move_base goal'), result.get('ocr')),
         'warehouse_entry': span(result.get('warehouse_nav'), entry_end),
         'stopped_to_grasp': span(result.get('stopped'), result.get('grasp')),
         'whole': span(result.get('start'), result.get('end')),

@@ -1275,6 +1275,24 @@ class SimCollab {
     // Every category surveys the same aisle. Learn the target only from RGB-D.
     const double bearings[] = {-1.57, -2.05, 0.0, 1.57, 2.05, PI};
     using Station = std::pair<double, double>;
+    const std::vector<Station> inner_upstream{{-0.65, -1.70}, {-0.62, -2.40}};
+    const std::vector<Station> outer_upstream{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
+    const Station inner_view{0.60, -2.15};
+    const Station outer_view{1.15, -2.65};
+    const auto navigate_upstream = [&](const std::vector<Station>& upstream, const std::string& label) {
+      for (size_t i = 0; i < upstream.size(); ++i) {
+        const auto& point = upstream[i];
+        const double yaw = i + 1 == upstream.size() ? 0.0 : -PI/2;
+        const std::string waypoint = label + " " + std::to_string(i + 1);
+        entrance_stalled_ = false;
+        if (!canPlanTo(point.first, point.second, yaw) ||
+            !moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true)) {
+          status(waypoint + ": failed");
+          return false;
+        }
+      }
+      return true;
+    };
     std::vector<Station> visited;
     int retries = 0;
     std::string candidate = "initial";
@@ -1311,25 +1329,10 @@ class SimCollab {
         }
         // Change the approach topology before resending an OCR viewpoint.
         // These are aisle waypoints, independent of item/sign/object poses.
-        const std::vector<Station> upstream = retries == 1 ?
-            std::vector<Station>{{-0.65, -1.70}, {-0.62, -2.40}} :
-            std::vector<Station>{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
-        bool arrived = true;
-        for (size_t i = 0; i < upstream.size(); ++i) {
-          const auto& point = upstream[i];
-          const double yaw = i + 1 == upstream.size() ? 0.0 : -PI/2;
-          const std::string label = "warehouse entrance retry " + std::to_string(retries) +
-              "/2 candidate " + candidate + " upstream " + std::to_string(i+1);
-          entrance_stalled_ = false;
-          if (!canPlanTo(point.first, point.second, yaw) ||
-              !moveBaseTo(point.first, point.second, yaw, label, 60.0, true)) {
-            status(label + ": failed");
-            arrived = false;
-            break;
-          }
-        }
-        if (arrived) {
-          station = retries == 1 ? Station{0.60, -2.15} : Station{1.15, -2.65};
+        const std::string approach = "warehouse entrance retry " + std::to_string(retries) +
+            "/2 candidate " + candidate + " upstream";
+        if (navigate_upstream(retries == 1 ? inner_upstream : outer_upstream, approach)) {
+          station = retries == 1 ? inner_view : outer_view;
           if (observe(station)) return true;
         }
         if (!entrance_stalled_) break;
@@ -1341,8 +1344,24 @@ class SimCollab {
       }
       return false;
     };
-    const Station initial[] = {{1.02, -1.91}, {0.60, -2.15}, {1.15, -2.65}};
+    status("warehouse sign search: started");
+    const Pose6 start = poseOf(robot_);
+    // From the northwest, use the known upstream junction before entering
+    // the aisle so we stay clear of the eastward dead end while carrying.
+    if (start.ok && start.x <= inner_upstream.front().first &&
+        start.y >= inner_upstream.front().second && freshLocalCostmap()) {
+      if (navigate_upstream(inner_upstream, "warehouse initial upstream") &&
+          observe_with_recovery(inner_view)) return true;
+      if (recovery_exhausted) return false;
+      if (!move_base_client_.getState().isDone()) {
+        stopBase();
+        status("warehouse initial upstream: previous navigation goal still active; stopped");
+        return false;
+      }
+    }
+    const Station initial[] = {{1.02, -1.91}, inner_view, outer_view};
     for (const auto& station : initial) {
+      if (std::find(visited.begin(), visited.end(), station) != visited.end()) continue;
       if (observe_with_recovery(station)) return true;
       if (recovery_exhausted) return false;
     }
