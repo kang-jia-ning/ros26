@@ -4,6 +4,18 @@ v60 日用品从 `(1.13356,-1.88267,1.98934)` 转向 `-1.57074 rad`；382.598 �
 
 `v61`（`983276d`）在选驶离方向时即检查局部跟踪器的全程转向与 v59 的双重直线门控，停稳后仍复查实测朝向。若转向已被 `move_base` 中止，且确认停稳和取得新地图，则在原有次数内拒绝该方向、考虑其他出口。车体足迹、障碍余量、最短 0.20 m 目标和放置前逻辑不变。 [构建通过](/home/ucar/gazebo_evidence/round33-20261118/v61-build.log) · [布局 A/B 与后续门控](/home/ucar/gazebo_evidence/round33-20261118/v61-gated-series.log)
 
+## v61 布局 A 固定回放：严格 3/3
+
+同一原始道具布置、自然出生点，每单一次原 WAV → 私有麦克风 → Vosk。同次启动内三单均有正确原生终态及播报、全程墙锥接触 0，按当单 OCR 中心复算落点，11 项保护哈希保持一致，干净退出且退出码 0。计时为仿真秒 / 墙钟秒。
+
+| 品类 | 取货导航 | 找标牌 | 入库 | 停稳到夹稳 | 整单 | 落点误差 m |
+|---|---:|---:|---:|---:|---:|---:|
+| [Food](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L/Food/result.json) | 44.900 / 150.195 | 29.103 / 117.956 | 19.459 / 78.007 | 21.878 / 75.502 | 162.634 / 596.701 | 0.02574 |
+| [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L/Daily_Necessities/result.json) | 13.502 / 46.052 | 58.290 / 228.561 | 2.452 / 9.647 | 22.417 / 77.095 | 143.608 / 533.400 | 0.02565 |
+| [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L/Electronics/result.json) | 16.001 / 54.918 | 51.060 / 201.806 | 2.851 / 11.356 | 21.175 / 72.522 | 137.348 / 511.205 | 0.02949 |
+
+Food 于 204.652 秒尝试前向绕行，205.727 秒被实时检查中断；用原 `move_base` 于 220.330 秒到站，不能算完整绕行已通过。日用品于 400.643 秒拒绝原驶离方向：占用格 `(1.1625,-2.3375)` 在前行 0.175 m 处进入复检扫掠。改向后 403.935 秒驶离到位、404.454 秒 `OK`。该固定回放不计入全新布局。串行驱动已启动布局 B；仅 A、B 两组均过才开启正式序列。 [整场证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/closed-repair-v61-layoutA-summary.log)
+
 # 2026-11-24 v60：在进站前检查绕行
 
 [v59 六帧复算](/home/ucar/gazebo_evidence/round33-20261118/v59-layoutA-parking-forensics/detour.json)显示，202.679 秒观察位姿至首个站位的折线路径最低额外净空约 0.0134 m；203.691 秒仍有约 0.0239 m。到 225.902 秒，车已卡在 `(1.05116,-2.08369,-1.53642)`，原有限搜索无候选。v60（`1541117`）把同一局部绕行移至首次站位目标派发前，仅在直接进站的转向／直线／对正未通过原门控且存在完整绕行路径时执行；否则保留正常 `move_base`。原足迹、锥桶余量、逐段在线检查与非倒车约束不变。v59 的驶离检查保留。
