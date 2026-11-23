@@ -71,13 +71,20 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         reached_ = true;
         return true;
       }
-      const double step = std::copysign(std::min(std::abs(error), 0.30), error);
-      if (!swept_turn(step)) {
+      // Check the entire turn that a held command can produce in 0.5 s.
+      // In tight spots keep the original shorter check available.
+      double step = std::copysign(std::min(std::abs(error), 0.48), error);
+      bool safe_turn = swept_turn(step);
+      if (!safe_turn && std::abs(step) > 0.30) {
+        step = std::copysign(0.30, error);
+        safe_turn = swept_turn(step);
+      }
+      if (!safe_turn) {
         // TCP alignment can absorb a small heading error at a tight standoff.
         reached_ = std::abs(error) <= 0.30 && clear(p.x, p.y, yaw);
         return reached_;
       }
-      cmd.angular.z = std::copysign(std::min(0.68, 2.0 * std::abs(step)), error);
+      cmd.angular.z = std::copysign(2.0 * std::abs(step), error);
       return true;
     }
 
@@ -181,7 +188,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
           turn_goal_x_ = goal.position.x;
           turn_goal_y_ = goal.position.y;
         }
-        cmd.angular.z = std::copysign(std::min(0.60, 2.0 * std::abs(best_turn)), best_turn);
+        cmd.angular.z = std::copysign(std::min(0.96, 2.0 * std::abs(best_turn)), best_turn);
         return true;
       }
     }
