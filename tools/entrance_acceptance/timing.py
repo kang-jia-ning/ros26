@@ -22,7 +22,8 @@ def summarize(task):
                 'verification': 'measured' if valid else '未验证：缺少有序边界或墙钟记录'}
 
     nav_start = first('pickup survey viewpoint: move_base goal')
-    entry_end = first('warehouse park spot: move_base 到位')
+    entry_end = first(('warehouse park spot: move_base 到位',
+                       'warehouse park spot: reached with checked forward approach'))
     record = {
         'source': str(task / 'events.jsonl'),
         'clock_basis': 'event.t = ROS simulation; event.wall = time.monotonic seconds',

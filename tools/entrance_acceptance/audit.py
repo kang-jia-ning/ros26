@@ -90,7 +90,8 @@ def on_string(m, kind):
                 stage = 'survey'
             elif s.startswith('warehouse OCR: ') and '电子产品' in s and ' confidence ' in s:
                 ocr = rec
-            elif s.startswith('warehouse park spot: move_base goal'):
+            elif s.startswith(('warehouse park spot: move_base goal',
+                               'warehouse parking approach station: move_base goal')):
                 if parked is None:
                     parked = rec
                 stage = 'carry'
