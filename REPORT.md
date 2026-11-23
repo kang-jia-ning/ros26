@@ -16,11 +16,23 @@
 
 v56 正式随机验收在首个全新布局的 Food 终态 `FAIL|Food|warehouse_ocr` 后停止，严格 0/1；同场日用品和电子产品未接单，本次未启动第二个全新布局。Food 的取货阶段完成，但未取得仓库 OCR，也没有落点。墙锥接触为 0，进程干净退出，11 项保护哈希一致。 [布局与完整原始证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix) · [严格索引](/home/ucar/gazebo_evidence/round33-20261118/attempts.json)
 
-172.405 秒到达内侧上游第一点，188.609 秒第二上游点中止。其后多个观察点无法完成。213.501 秒位于 `(0.51005, -2.44063)` 时原地朝向复检，仍未读到食品标牌；217.924 秒结束 OCR 搜索。离线检查该局 188.282 秒局部代价图时，固定点 `(1.02, -1.91)` 朝向 `-1.57 rad` 的足迹净空复算为正约 0.102 m，但 v56 的朝向无关 0.31 m 圆形筛查仍将此点判为被占用。该差异表明本次早期筛查过于保守；复算是记录快照分析，不是同步控制测量。必须按实际候选朝向处理筛查，并保留局部规划器的在线扫掠碰撞约束，之后重新验证。 [188.282 秒代价图快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/parking-capture/188.282.json) · [任务状态时序](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/Food/audit.log)
+172.405 秒下发内侧上游第一点，181.106 秒到位；188.609 秒第二上游点中止。其后多个观察点无法完成。213.501 秒位于 `(0.51005, -2.44063)` 时原地朝向复检，仍未读到食品标牌；217.924 秒结束 OCR 搜索。离线检查该局 188.282 秒局部代价图时，固定点 `(1.02, -1.91)` 朝向 `-1.57 rad` 的足迹净空复算为正约 0.102 m，但 v56 的朝向无关 0.31 m 圆形筛查仍将此点判为被占用。该差异表明本次早期筛查过于保守；复算是记录快照分析，不是同步控制测量。必须按实际候选朝向处理筛查，并保留局部规划器的在线扫掠碰撞约束，之后重新验证。 [188.282 秒代价图快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/parking-capture/188.282.json) · [任务状态时序](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/Food/audit.log)
 
 # v57 固定布局 A：标牌可见，仓库接近导航失败
 
-回放 v56 首个全新布局的原始道具布置和自然出生点。v57 按每个候选 yaw 检查矩形底盘足迹后，于 203.724 仿真秒抵达 `(1.02, -1.91)`，204.324 秒底盘 OCR 以 0.999937 置信度读到食品标牌。随后五个由原有安全检查给出的入库接近目标均被 `move_base` 中止，245.820 秒原生终态为 `FAIL|Food|nav_warehouse`，落点未发生；该回放退出码 1，不能算通过。墙锥接触为 0。 [回放与失败日志](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz) · [逐项审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz/Food/audit.log)
+回放 v56 首个全新布局的原始道具布置和自然出生点。v57 按每个候选 yaw 检查矩形底盘足迹后，于 203.724 仿真秒抵达 `(1.02, -1.91)`，204.324 秒底盘 OCR 以 0.999937 置信度读到食品标牌。随后 4 个上游停车站位和 2 个直达停车位均被 `move_base` 中止，245.820 秒原生终态为 `FAIL|Food|nav_warehouse`，落点未发生；该回放退出码 1，不能算通过。墙锥接触为 0。 [回放与失败日志](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz) · [逐项审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz/Food/audit.log)
+
+# 2026-11-24 v56 正式 random2
+
+`v56`（`0c13345`）在同一 random2 道具记录、自然出生点和原始 Food WAV → Vosk 链路下连续严格通过 **3/3**。计时为仿真秒 / 墙钟秒。
+
+| 局 | 取货导航 | 找标牌 | 入库 | 停稳到夹稳 | 整单 | 落点误差 m |
+|---|---:|---:|---:|---:|---:|---:|
+| [R1](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-random2-v56-r1.cAYXRX/Food/result.json) | 42.800 / 142.184 | 19.825 / 75.322 | 6.864 / 25.783 | 21.758 / 72.723 | 136.436 / 476.940 | 0.04296 |
+| [R2](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-random2-v56-r2.TErGL8/Food/result.json) | 43.401 / 144.468 | 19.911 / 78.430 | 6.965 / 27.181 | 22.114 / 75.533 | 137.612 / 490.913 | 0.04654 |
+| [R3](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-random2-v56-r3.wY4bb7/Food/result.json) | 43.400 / 147.400 | 20.399 / 80.161 | 6.912 / 26.953 | 21.957 / 76.175 | 137.862 / 495.712 | 0.03977 |
+
+三局均低于 140.991 仿真秒，均为原生成功及正确播报、落点 ≤0.25 m、墙锥接触 0、11 项保护哈希一致、干净退出。落点误差比 v41 唯一成功样本 0.01481 m 大，不能据此宣称精度不退化。后续首个全新布局失败（见上节），因此完整正式序列未通过。 [驱动原始记录](/home/ucar/gazebo_evidence/round33-20261118/v56-final-series.log) · [计时索引](/home/ucar/gazebo_evidence/round33-20261118/timing-index.json)
 
 # 2026-11-24 v55 正式 random2
 
