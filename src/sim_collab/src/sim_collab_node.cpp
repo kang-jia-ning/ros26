@@ -2007,9 +2007,25 @@ class SimCollab {
     double shift_y = 0;
   };
 
+  bool warehouseExitCorridorClear(const Pose6& facing, double distance, bool future,
+                                  Pose6& goal, std::string* why = nullptr) {
+    const double dx = distance * std::cos(facing.yaw);
+    const double dy = distance * std::sin(facing.yaw);
+    goal = facing;
+    goal.x += dx;
+    goal.y += dy;
+    // Closer cone returns may mark the next local cell during the approach.
+    constexpr double exit_buffer = 0.025;
+    if (!clearBaseMotion(facing, dx, dy, nullptr, why, exit_buffer)) return false;
+    if (checkForwardSegment(facing, goal, future)) return true;
+    if (why) *why = "a blocked local tracker sweep";
+    return false;
+  }
+
   bool findWarehouseTurnAndForward(const Pose6& base, const Warehouse& house,
                                    WarehouseDeparture& departure,
-                                   const std::vector<double>& rejected_yaws = {}) {
+                                   const std::vector<double>& rejected_yaws,
+                                   bool departing) {
     if (!base.ok) return false;
 
     const double outward = wrapAngle(house.yaw + PI);
@@ -2030,8 +2046,12 @@ class SimCollab {
         }
       }
       if (!clear_turn) continue;
+      if (departing && !checkForwardSegment(base, rotated, true)) continue;
       for (double distance : {0.27, 0.20}) {
-        if (clearBaseMotion(rotated, distance * std::cos(yaw), distance * std::sin(yaw))) {
+        Pose6 goal;
+        const bool clear = departing ? warehouseExitCorridorClear(rotated, distance, true, goal) :
+            clearBaseMotion(rotated, distance * std::cos(yaw), distance * std::sin(yaw));
+        if (clear) {
           departure = {yaw, distance};
           return true;
         }
@@ -2042,9 +2062,9 @@ class SimCollab {
 
   bool findWarehouseDeparture(const Pose6& base, const Warehouse& house,
                               WarehouseDeparture& departure,
-                              const std::vector<double>& rejected_yaws = {}) {
+                              const std::vector<double>& rejected_yaws = {}, bool departing = false) {
     if (!base.ok) return false;
-    if (findWarehouseTurnAndForward(base, house, departure, rejected_yaws)) return true;
+    if (findWarehouseTurnAndForward(base, house, departure, rejected_yaws, departing)) return true;
     // A holonomic chassis can first gain turning room without reversing.
     // Validate the complete translation, subsequent turn and forward sweep.
     for (double distance : {0.12, 0.18, 0.24}) {
@@ -2055,7 +2075,7 @@ class SimCollab {
         Pose6 shifted = base;
         shifted.x += dx;
         shifted.y += dy;
-        if (findWarehouseTurnAndForward(shifted, house, departure, rejected_yaws)) {
+        if (findWarehouseTurnAndForward(shifted, house, departure, rejected_yaws, departing)) {
           departure.shift_x = dx;
           departure.shift_y = dy;
           return true;
@@ -2103,7 +2123,7 @@ class SimCollab {
       const Pose6 stopped = poseOf(robot_);
       WarehouseDeparture departure;
       if (!stopped.ok || !waitForLocalCostmap(3.0) ||
-          !findWarehouseDeparture(stopped, house, departure, rejected_yaws)) {
+          !findWarehouseDeparture(stopped, house, departure, rejected_yaws, true)) {
         status("warehouse exit: no clear turn and forward sweep from the placement pose");
         return false;
       }
@@ -2113,28 +2133,22 @@ class SimCollab {
         rejected_yaws.clear();
         continue;
       }
-      if (!moveBaseTo(stopped.x, stopped.y, departure.yaw, "warehouse exit turn", 15.0) ||
-          !waitForStoppedBase()) return false;
+      if (!moveBaseTo(stopped.x, stopped.y, departure.yaw, "warehouse exit turn", 15.0)) {
+        if (move_base_client_.getState() != actionlib::SimpleClientGoalState::ABORTED ||
+            !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+        rejected_yaws.push_back(departure.yaw);
+        status("warehouse exit: choosing another heading after the checked turn was interrupted");
+        continue;
+      }
+      if (!waitForStoppedBase()) return false;
       if (!waitForLocalCostmap(3.0, ros::Time::now())) return false;
       const Pose6 facing_exit = poseOf(robot_);
       if (!facing_exit.ok || std::abs(wrapAngle(facing_exit.yaw - departure.yaw)) > 0.18) return false;
-      Pose6 forward_goal = facing_exit;
+      Pose6 forward_goal;
       std::string reason;
-      const auto clear_exit = [&](double distance) {
-        const double dx = distance * std::cos(facing_exit.yaw);
-        const double dy = distance * std::sin(facing_exit.yaw);
-        forward_goal.x = facing_exit.x + dx;
-        forward_goal.y = facing_exit.y + dy;
-        // Reserve an additional local cell in front of the departure goal:
-        // closer cone returns may mark the next cell during the approach.
-        // Also test the exact padded footprint of the tracker doing the move.
-        constexpr double exit_buffer = 0.025;
-        if (!clearBaseMotion(facing_exit, dx, dy, nullptr, &reason, exit_buffer)) return false;
-        if (checkForwardSegment(facing_exit, forward_goal, false)) return true;
-        reason = "a blocked local tracker sweep";
-        return false;
-      };
-      if (!clear_exit(departure.distance) && (departure.distance <= 0.20 || !clear_exit(0.20))) {
+      if (!warehouseExitCorridorClear(facing_exit, departure.distance, false, forward_goal, &reason) &&
+          (departure.distance <= 0.20 ||
+           !warehouseExitCorridorClear(facing_exit, 0.20, false, forward_goal))) {
         // move_base accepts a small heading tolerance. Do not repeatedly
         // select a nominal heading whose actual stopped corridor is blocked.
         rejected_yaws.push_back(departure.yaw);
