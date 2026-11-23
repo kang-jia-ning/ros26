@@ -184,6 +184,36 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       }
     }
 
+    // In a narrow aisle, a small turn can make a viable lateral target
+    // reachable even when the fully aligned turn above is obstructed.
+    if (target.distance() < 0.07 && goal_dist > 0.14) {
+      double best_turn = 0.0;
+      double best_score = -std::numeric_limits<double>::infinity();
+      for (int sign : {-1, 1}) {
+        for (int step = 1; step <= 6; ++step) {
+          const double turn = sign * step * 0.04;
+          if (!swept_turn(turn)) break;
+          const Target rotated = select_target(yaw + turn);
+          if (!rotated.valid() || rotated.distance() < std::max(0.10, target.distance() + 0.06)) {
+            continue;
+          }
+          const double score = rotated.distance() + 2.0 * rotated.margin - 0.20 * std::abs(turn);
+          if (score > best_score) {
+            best_score = score;
+            best_turn = turn;
+          }
+        }
+      }
+      if (best_turn != 0.0) {
+        // Bound the turn to the checked sweep even if PoseDrive holds this
+        // command for its full 0.5 s timeout.
+        cmd.angular.z = 2.0 * best_turn;
+        ROS_INFO_THROTTLE(2.0, "CollabLocalPlanner: short checked turn toward lateral path at (%.3f, %.3f), %.3f rad",
+                          p.x, p.y, best_turn);
+        return true;
+      }
+    }
+
     if (!target.valid()) {
       // Find a short translation that increases turn clearance. The regular
       // route can resume once there is enough room for the next checked turn.
