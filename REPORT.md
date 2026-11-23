@@ -1,8 +1,16 @@
+# 2026-11-24 v61：驶离前同时筛选转向和直行
+
+v60 日用品从 `(1.13356,-1.88267,1.98934)` 转向 `-1.57074 rad`；382.598 秒卡在原地 `-2.32584 rad`。五帧复算中，原方向 0.20 m 前行在 379.582 秒只有约 0.012 m 协同扫掠净空，不够新增 0.025 m 保留量；382.598 秒附近 `(0.8125,-1.9625)` 的 cone_15 观测格让剩余转向的跟踪器净空变为约 −0.010 m。同时在 379.582 秒的起始姿态，候选 `-0.785 rad` 的转向约 +0.024 m、0.27 m 前行约 +0.103 m 跟踪器净空。因此，先选预计直行不安全的方向可能把底盘朝向送入转身死角。 [复算数据](/home/ucar/gazebo_evidence/round33-20261118/v60-layoutA-exit-forensics/turn-clearance.json)
+
+`v61`（`983276d`）在选驶离方向时即检查局部跟踪器的全程转向与 v59 的双重直线门控，停稳后仍复查实测朝向。若转向已被 `move_base` 中止，且确认停稳和取得新地图，则在原有次数内拒绝该方向、考虑其他出口。车体足迹、障碍余量、最短 0.20 m 目标和放置前逻辑不变。 [构建通过](/home/ucar/gazebo_evidence/round33-20261118/v61-build.log) · [布局 A/B 与后续门控](/home/ucar/gazebo_evidence/round33-20261118/v61-gated-series.log)
+
 # 2026-11-24 v60：在进站前检查绕行
 
 [v59 六帧复算](/home/ucar/gazebo_evidence/round33-20261118/v59-layoutA-parking-forensics/detour.json)显示，202.679 秒观察位姿至首个站位的折线路径最低额外净空约 0.0134 m；203.691 秒仍有约 0.0239 m。到 225.902 秒，车已卡在 `(1.05116,-2.08369,-1.53642)`，原有限搜索无候选。v60（`1541117`）把同一局部绕行移至首次站位目标派发前，仅在直接进站的转向／直线／对正未通过原门控且存在完整绕行路径时执行；否则保留正常 `move_base`。原足迹、锥桶余量、逐段在线检查与非倒车约束不变。v59 的驶离检查保留。
 
 [构建](/home/ucar/gazebo_evidence/round33-20261118/v60-build.log)通过。[串行驱动](/home/ucar/gazebo_evidence/round33-20261118/v60-gated-series.log)已从布局 A 开始；仅在 A、B 各自严格 3/3 后启动同版正式验收。源码与正式验收脚本在序列期间冻结。
+
+布局 A 严格 **0/2**，干净退出、退出码 1，11 项保护哈希一致、两单墙锥接触均为 0，电子产品未接单。Food 的受检绕行于 203.625 秒开始，204.796 秒被在线检查中断，之后用原 `move_base` 于 218.649 秒到站；253.921 秒原生 `OK|Food|食品区`，整单 160.899 仿真秒、落点 0.02507 m。日用品整单 128.003 仿真秒，已放稳、落点 0.03097 m，但 386.950 秒驶离转向中止并报原生 `FAIL|Daily_Necessities|warehouse_exit`，未走到直行复检。布局 B、正式和恢复诊断均未开始。 [Food 审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v60-layoutA.iGu0tj/Food/audit.log) · [日用品审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v60-layoutA.iGu0tj/Daily_Necessities/audit.log)
 
 # 2026-11-24 v59 固定布局 A：仍卡在驶离之前
 
