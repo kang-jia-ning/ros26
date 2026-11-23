@@ -1,3 +1,11 @@
+# 2026-11-24 v58 布局 A 固定回放：Food 完成，日用品驶离失败
+
+候选 `v58`（`79d0f81`）只在首个上游停车站位被 `move_base` 中止后尝试限距的折线绕行，复用局部规划器的矩形足迹扫掠和在线复查，禁止倒车。v57 原始 209.012 秒快照可复算到第一停车站位的折线：先转向 −1.980 rad，前行 0.30 m，转向 −2.539 rad，再前进并在站位调整朝向；五段附加净空最低 0.0185 m。226.217 秒主要受 cone_12 区域占用格阻挡的卡点，同一有限搜索找不到候选。 [离线复算与限制](/home/ucar/gazebo_evidence/round33-20261118/v57-layoutA-parking-forensics/NOTES.md)
+
+v58 回放没有触发新增停车绕行。Food 在备选观察点于 220.063 秒确认 OCR，234.760 秒经原停车站位与受检末段抵达，265.103 秒原生 `OK|Food|食品区`。日用品于 364.338 秒确认 OCR、391.929 秒报告物块已放稳，驶离方向 −1.6812 rad 下的 0.20 m 目标于 402.870 秒被中止，原生 `FAIL|Daily_Necessities|warehouse_exit`。当场停止，电子产品未接单。两单落点误差为 0.03107 / 0.03188 m，整单为 172.364 / 132.505 仿真秒，均有全程接触覆盖且墙锥接触 0，11 项保护哈希一致并干净退出。因整场退出码 1，严格 **0/2**；布局 B 和正式序列均未启动。 [Food 原始审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v58-layoutA.NIMhNJ/Food/audit.log) · [日用品原始审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v58-layoutA.NIMhNJ/Daily_Necessities/audit.log) · [严格索引](/home/ucar/gazebo_evidence/round33-20261118/attempts.json)
+
+驶离时车实际上沿发出的方向走了约 0.169 m，最后距目标约 0.031 m，超过原 0.022 m 到位阈值。395.863 秒的局部快照复算中，目标处协同节点扫掠尚有约 +0.0036 m，而局部跟踪器含自身足迹 padding 后约 −0.0012 m；到 397.888 秒，更近的 cone_12 占用格使两者分别为 −0.0185 m / −0.0233 m。该时实际 `cmd_vel` 为零，最近前方激光约 0.172 m，全局路径仍剩四点。近照是异步采样，不等同于下发目标时的准确门控输入。395.863 秒 snapshot 中另一个候选 −π/4 rad 有约 0.085 m 跟踪器直线余量；必须在实车姿态和新鲜扫描下复检，不能用离线净空代替通过。 [395.863 秒驶离快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v58-layoutA.NIMhNJ/parking-capture/395.863.json) · [397.888 秒停滞快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v58-layoutA.NIMhNJ/parking-capture/397.888.json)
+
 # 2026-11-24 v56 布局 B 固定回放
 
 功能版本 `v56`（`0c13345`）。固定观察点在首次朝向导航前和行进中复查新鲜局部图的 0.31 m 转身区。已知致命格会阻止继续驶向该点；图外、未知格或陈旧数据不视为已确认占用，也不视为备选观察点已验证净空。保留原足迹、锥桶余量、OCR 和倒车门控。
