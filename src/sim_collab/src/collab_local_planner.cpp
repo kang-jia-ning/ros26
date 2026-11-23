@@ -668,6 +668,16 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       }
       return true;
     };
+    // Keep the normal route when even a simple checked straight transit to
+    // this station has room. A detour is only for obstructed approaches.
+    const double direct_dx = g.x - p.x, direct_dy = g.y - p.y;
+    double direct_margin = 0.15;
+    const double direct_yaw = std::atan2(direct_dy, direct_dx);
+    if (std::hypot(direct_dx, direct_dy) < 0.08 ||
+        (checkedTurn(collision, p.x, p.y, yaw, normalized(direct_yaw-yaw), direct_margin) &&
+         direct_margin >= stop_margin && line(p.x, p.y, direct_yaw, direct_dx, direct_dy, direct_margin) &&
+         checkedTurn(collision, g.x, g.y, direct_yaw, normalized(goal_yaw-direct_yaw), direct_margin) &&
+         direct_margin >= stop_margin)) return true;
     double score = std::numeric_limits<double>::infinity();
     double best_x = 0, best_y = 0, best_first = 0, best_second = 0, best_margin = 0;
     for (int step = -27; step <= 27; ++step) {

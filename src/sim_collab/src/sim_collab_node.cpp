@@ -2193,8 +2193,12 @@ class SimCollab {
   }
 
   bool tryParkingStationDetour(const Pose6& station) {
-    // Only take over the Twist stream after move_base has relinquished it.
-    if (move_base_client_.getState() != actionlib::SimpleClientGoalState::ABORTED ||
+    // Check while still at the observation side of the squeeze; waiting for
+    // an abort can leave neither a turn nor a forward detour from that pose.
+    // Only command the base once the preceding action is confirmed terminal.
+    const auto nav_state = move_base_client_.getState();
+    if ((nav_state != actionlib::SimpleClientGoalState::SUCCEEDED &&
+         nav_state != actionlib::SimpleClientGoalState::ABORTED) ||
         !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
     const Pose6 start = poseOf(robot_);
     if (!validRecoveryPose(start) || graspState() != "GRASPING") return false;
@@ -2235,9 +2239,10 @@ class SimCollab {
       Pose6 approach = candidate;
       approach.x = p.x;
       approach.y = p.y;
-      const bool reached = moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0);
-      if ((reached || (tried == 1 && tryParkingStationDetour(approach))) &&
-          finishWarehouseApproach(candidate)) {
+      const bool reached = (tried == 1 && tryParkingStationDetour(approach)) ||
+          (canPlanTo(p.x, p.y, candidate.yaw) &&
+           moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0));
+      if (reached && finishWarehouseApproach(candidate)) {
         status("warehouse park spot: reached with checked forward approach");
         return true;
       }
