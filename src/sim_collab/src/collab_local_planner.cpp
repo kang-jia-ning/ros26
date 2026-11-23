@@ -24,6 +24,8 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         &CollabLocalPlanner::planForwardEscape, this);
     forward_check_ = nh.advertiseService("check_forward",
         &CollabLocalPlanner::checkForward, this);
+    parking_approach_ = nh.advertiseService("plan_parking_approach",
+        &CollabLocalPlanner::planParkingApproach, this);
   }
 
   bool setPlan(const std::vector<geometry_msgs::PoseStamped>& plan) override {
@@ -563,6 +565,64 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
+  bool planParkingApproach(nav_msgs::GetPlan::Request& request,
+                           nav_msgs::GetPlan::Response& response) {
+    response.plan.poses.clear();
+    if (!costmap_) return true;
+    auto* grid = costmap_->getCostmap();
+    boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
+    geometry_msgs::PoseStamped robot;
+    if (!forwardRequest(request, robot, false)) return true;
+    const auto& p = robot.pose.position;
+    const auto& goal = request.goal.pose.position;
+    const double yaw = tf2::getYaw(request.goal.pose.orientation);
+    if (std::hypot(goal.x - p.x, goal.y - p.y) > 1.6) return true;
+    constexpr double reach = 0.60;
+    const CollisionSnapshot collision(costmap_, goal.x - reach, goal.y - reach,
+                                        goal.x + reach, goal.y + reach);
+    if (!collision.valid()) return true;
+    response.plan.header.frame_id = robot.header.frame_id;
+    response.plan.header.stamp = ros::Time::now();
+
+    // Allow the normal tracker to arrive from any heading where its 22 mm
+    // arrival tolerance still leaves turn room. Otherwise turn upstream.
+    const auto turn_room = [&](double x, double y) {
+      double margin = 0.15;
+      return checkedTurn(collision, x, y, yaw, 2.0 * M_PI, margin) ? margin : -1.0;
+    };
+    const auto append = [&](double x, double y) {
+      response.plan.poses.push_back(localPose(response.plan.header, x, y, p.z, yaw));
+    };
+    if (turn_room(goal.x, goal.y) >= 0.024) {
+      append(goal.x, goal.y);
+      return true;
+    }
+
+    struct Station { double x, y, score; };
+    std::vector<Station> stations;
+    for (double distance : {0.24, 0.36, 0.48, reach}) {
+      for (double offset : {0.0, 0.35, -0.35, 0.70, -0.70, 1.05, -1.05, 1.31, -1.31}) {
+        const double dx = distance * std::cos(yaw + offset);
+        const double dy = distance * std::sin(yaw + offset);
+        const double x = goal.x - dx, y = goal.y - dy;
+        if (std::hypot(x - p.x, y - p.y) > 1.6) continue;
+        double margin = 0.15;
+        if (!checkedTranslation(collision, x, y, yaw, dx, dy, margin) || margin < 0.024) continue;
+        const double rotation = turn_room(x, y);
+        if (rotation < 0.024) continue;
+        const double score = std::hypot(x - p.x, y - p.y) + distance -
+                             2.0 * std::min(rotation, margin);
+        stations.push_back({x, y, score});
+      }
+    }
+    std::stable_sort(stations.begin(), stations.end(), [](const Station& a, const Station& b) {
+      return a.score < b.score;
+    });
+    // These are alternatives for global routing, not executable waypoints.
+    for (const auto& station : stations) append(station.x, station.y);
+    return true;
+  }
+
   bool planForwardEscape(nav_msgs::GetPlan::Request& request,
                          nav_msgs::GetPlan::Response& response) {
     response.plan.poses.clear();
@@ -667,7 +727,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
-  ros::ServiceServer forward_plan_, forward_check_;
+  ros::ServiceServer forward_plan_, forward_check_, parking_approach_;
   ros::ServiceServer recovery_check_;
   costmap_2d::Costmap2DROS* costmap_ = nullptr;
   std::vector<geometry_msgs::PoseStamped> plan_;

@@ -135,6 +135,7 @@ class SimCollab {
     recovery_plan_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_recovery");
     forward_escape_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_forward_escape");
     check_forward_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/check_forward");
+    parking_approach_ = nh_.serviceClient<nav_msgs::GetPlan>("/move_base/CollabLocalPlanner/plan_parking_approach");
     detect_pickup_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_pickup");
     detect_warehouse_ = nh_.serviceClient<sim_collab::DetectWarehouse>("/sim_collab/detect_warehouse");
     get_model_ = nh_.serviceClient<gazebo_msgs::GetModelState>("/gazebo/get_model_state");
@@ -1991,13 +1992,82 @@ class SimCollab {
     return false;
   }
 
+  bool finishWarehouseApproach(const Pose6& target) {
+    if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+    const auto deadline = ros::WallTime::now() + ros::WallDuration(40.0);
+    ros::WallRate tick(20.0);
+    Pose6 previous = poseOf(robot_);
+    while (ros::ok() && ros::WallTime::now() < deadline) {
+      const Pose6 base = poseOf(robot_);
+      if (!validRecoveryPose(previous) || !validRecoveryPose(base) || !freshLocalCostmap() ||
+          graspState() != "GRASPING" || std::hypot(base.x - previous.x, base.y - previous.y) > 0.025 ||
+          std::abs(wrapAngle(base.yaw - previous.yaw)) > 0.08) break;
+      previous = base;
+      const double dx = target.x - base.x, dy = target.y - base.y;
+      const double distance = std::hypot(dx, dy);
+      const double angle = wrapAngle(target.yaw - base.yaw);
+      Pose6 turn = base;
+      turn.yaw = target.yaw;
+      geometry_msgs::Twist cmd;
+      if (std::abs(angle) > 0.012) {
+        if (!checkForwardSegment(base, turn, false) || !checkForwardSegment(turn, target, true)) break;
+        cmd.angular.z = clampv(1.5 * angle, -0.40, 0.40);
+      } else if (distance <= 0.008) {
+        return waitForStoppedBase();
+      } else {
+        const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+        const double vx = c * dx + s * dy, vy = -s * dx + c * dy;
+        if (vx < 0 || !checkForwardSegment(base, target, false)) break;
+        const double gain = std::min(1.6, 0.10 / distance);
+        // The entire remaining line was checked. Even a command held for
+        // PoseDrive's 0.5 s timeout stays within that line.
+        cmd.linear.x = gain * vx;
+        cmd.linear.y = gain * vy;
+      }
+      cmd_pub_.publish(cmd);
+      tick.sleep();
+    }
+    stopBase();
+    status("warehouse park spot: checked approach interrupted by pose, load, obstacles or deadline");
+    return false;
+  }
+
+  bool approachWarehouseParking(const Pose6& candidate) {
+    if (!waitForLocalCostmap(3.0)) return false;
+    const Pose6 start = poseOf(robot_);
+    if (!validRecoveryPose(start)) return false;
+    nav_msgs::GetPlan query;
+    query.request.start = recoveryPoseMessage(start);
+    query.request.goal = recoveryPoseMessage(candidate);
+    if (!parking_approach_.call(query)) return false;
+    size_t tried = 0;
+    for (const auto& station : query.response.plan.poses) {
+      const auto& p = station.pose.position;
+      if (std::hypot(p.x - candidate.x, p.y - candidate.y) < 0.001) {
+        return canPlanTo(p.x, p.y, candidate.yaw) &&
+               moveBaseTo(p.x, p.y, candidate.yaw, "warehouse park spot", 75.0);
+      }
+      if (!canPlanTo(p.x, p.y, candidate.yaw)) continue;
+      if (++tried > 2) break;
+      if (moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0) &&
+          finishWarehouseApproach(candidate)) {
+        status("warehouse park spot: reached with checked forward approach");
+        return true;
+      }
+    }
+    status("warehouse park spot: no checked approach reached this standoff");
+    return false;
+  }
+
   bool parkAtWarehouse(const Warehouse& house) {
     // A shorter reach leaves room behind the chassis when a cone blocks
     // turning at the usual stand-off. The sign still defines every centre.
     const double approaches[][2] = {{0.0, 0.48}, {PI/6, 0.48}, {-PI/6, 0.48},
                                     {0.0, 0.40}, {PI/6, 0.40}, {-PI/6, 0.40},
                                     {PI/3, 0.48}, {-PI/3, 0.48}, {PI/2, 0.48}, {-PI/2, 0.48}};
-    for (const auto& approach : approaches) {
+    // Keep the original checked tracker as a fallback for arrival headings
+    // or tight approach geometries outside the staging pose search.
+    for (bool use_staging : {true, false}) for (const auto& approach : approaches) {
       const double yaw = wrapAngle(house.yaw + approach[0]);
       const double c = std::cos(yaw), s = std::sin(yaw);
       const double distance = approach[1];
@@ -2011,9 +2081,10 @@ class SimCollab {
       extended_tcp.x = x + 0.37 * c;
       extended_tcp.y = y + 0.37 * s;
       const double nudge = distance - 0.36;
-      if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018) ||
-          !canPlanTo(x, y, yaw)) continue;
-      if (!moveBaseTo(x, y, yaw, "warehouse park spot", 75.0)) continue;
+      if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018)) continue;
+      const bool reached = use_staging ? approachWarehouseParking(candidate) :
+          (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
+      if (!reached) continue;
       if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
       // The front lidar can miss a cone behind the eventual placement pose.
       // Observe the surroundings while still at the wider parking standoff,
@@ -2591,7 +2662,8 @@ class SimCollab {
   ros::NodeHandle pnh_;
   ros::Publisher cmd_pub_, arm_pub_, grip_pub_, done_pub_, announce_pub_, status_pub_;
   ros::Subscriber cmd_sub_, scan_sub_, costmap_sub_, walls_sub_, joint_sub_, ready_sub_, state_sub_, task_sub_;
-  ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, forward_escape_, check_forward_, detect_pickup_, detect_warehouse_;
+  ros::ServiceClient get_model_, get_link_, make_plan_, recovery_plan_, forward_escape_, check_forward_;
+  ros::ServiceClient parking_approach_, detect_pickup_, detect_warehouse_;
   ros::ServiceClient set_state_;
   actionlib::SimpleActionClient<move_base_msgs::MoveBaseAction> move_base_client_;
   bool use_move_base_ = true;
