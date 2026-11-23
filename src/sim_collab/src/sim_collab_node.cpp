@@ -1090,17 +1090,26 @@ class SimCollab {
     return readVisualCube(category, cube, label);
   }
 
-  bool discoverPickup(const std::string& category, Pose6& cube) {
+  static constexpr double kPickupSurveyX = -1.47;
+  static constexpr double kPickupSurveyY = -0.71;
+
+  bool finishPickupSurvey() {
+    for (double yaw : {-2.02, -0.46, 0.29}) {
+      if (!moveBaseTo(kPickupSurveyX, kPickupSurveyY, yaw, "pickup camera sweep", 12.0)) return false;
+    }
+    return true;
+  }
+
+  bool discoverPickup(const std::string& category, Pose6& cube, bool& survey_deferred) {
     if (!detect_pickup_.waitForExistence(ros::Duration(5.0))) {
       status("pickup vision: camera detector unavailable");
       return false;
     }
-    // All requests use the same viewpoints. Scan the three areas on the
-    // first pass. Rear headings complete the turn without taking an image.
+    // Use the same camera views for every category. When the primary photos
+    // agree, defer the rear lidar sweep until a pickup route needs it.
     struct View { double yaw; bool photograph; };
-    const double stations[][2] = {{-1.47, -0.71}, {-1.45, -0.66}};
-    const View primary[] = {{0.29, true}, {1.48, true}, {2.69, true},
-                            {-2.02, false}, {-0.46, false}, {0.29, false}};
+    const double stations[][2] = {{kPickupSurveyX, kPickupSurveyY}, {-1.45, -0.66}};
+    const View primary[] = {{0.29, true}, {1.48, true}, {2.69, true}};
     const View backup[] = {{0.29, true}, {1.08, true}, {1.48, true}, {2.23, true},
                            {2.69, true}, {-2.80, true}, {-2.02, true},
                            {-1.24, true}, {-0.46, true}, {0.29, false}};
@@ -1140,6 +1149,7 @@ class SimCollab {
         if (observation_motion_failed_) return false;
       }
       if (complete && observed.ok) {
+        survey_deferred = (attempt == 0);
         cube = observed;
         std::ostringstream message;
         message << "pickup vision: confirmed " << label << " (" << category << ") at ("
@@ -1147,6 +1157,7 @@ class SimCollab {
         status(message.str());
         return true;
       }
+      if (attempt == 0 && complete) finishPickupSurvey();
     }
     status("pickup vision: requested item not confirmed after scanning");
     return false;
@@ -2396,9 +2407,23 @@ class SimCollab {
 
       Pose6 cube_pose;
       PickupStations attempted_stations;
-      if (!discoverPickup(category, cube_pose) || !navigateToPickup(category, cube_pose, attempted_stations)) {
+      bool survey_deferred = false;
+      if (!discoverPickup(category, cube_pose, survey_deferred)) {
         failPick(category);
         return;
+      }
+      if (!navigateToPickup(category, cube_pose, attempted_stations)) {
+        // An empty attempt list means planning and reserve checks rejected
+        // every station before sending a goal. The base is still at the view.
+        if (!survey_deferred || !attempted_stations.empty() || observation_motion_failed_) {
+          failPick(category);
+          return;
+        }
+        status("pickup survey: restoring rear sweep before planning again");
+        if (!finishPickupSurvey() || !navigateToPickup(category, cube_pose, attempted_stations)) {
+          failPick(category);
+          return;
+        }
       }
 
       status("base stopped at pick spot");
