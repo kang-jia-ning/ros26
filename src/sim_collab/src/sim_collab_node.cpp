@@ -715,28 +715,38 @@ class SimCollab {
     ros::Duration(0.2).sleep();
   }
 
+  enum class SurveyCheck { None, TargetPose, TargetPoseAndTurnSpace };
+  enum class SurveyBlock { None, TargetPose, TurnSpace };
+
   /// 用 move_base 导航到目标（场景地图 + 激光避障）。
   /// 返回 false 表示没到（后续应终止任务而不是退化成穿墙的内置导航）。
   /// 到点后 yaw 可能仍差 <0.30 rad（nav 配置的容差），
   /// 取货由 TCP 闭环对位吸收，泊库由 rotateTo 尽力对齐。
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
                   double timeout = 420.0, bool watch_entrance = false,
-                  bool check_survey_pose = false, bool* survey_pose_blocked = nullptr) {
-    if (survey_pose_blocked) *survey_pose_blocked = false;
+                  SurveyCheck survey_check = SurveyCheck::None,
+                  SurveyBlock* survey_block = nullptr) {
+    if (survey_block) *survey_block = SurveyBlock::None;
     if (!use_move_base_ || !move_base_client_.waitForServer(ros::Duration(5.0))) {
       status(label + ": move_base unavailable");
       return false;
     }
-    const auto occupied_survey_pose = [&](const char* phase) {
-      if (!check_survey_pose || surveyPoseSpace(tx, ty, yaw) != SurveyTurnSpace::Blocked) return false;
-      if (survey_pose_blocked) *survey_pose_blocked = true;
+    const auto occupied_survey = [&](const char* phase) {
+      if (survey_check == SurveyCheck::None) return false;
+      const bool turn_blocked = survey_check == SurveyCheck::TargetPoseAndTurnSpace &&
+          surveyTurnSpace(tx, ty) == SurveyTurnSpace::Blocked;
+      if (!turn_blocked && surveyPoseSpace(tx, ty, yaw) != SurveyTurnSpace::Blocked) return false;
+      if (survey_block) *survey_block = turn_blocked ? SurveyBlock::TurnSpace : SurveyBlock::TargetPose;
+      // An occupied survey destination is not an entrance stall.
+      entrance_stalled_ = false;
       std::ostringstream message;
-      message << label << ": occupied target-pose clearance at (" << tx << ", " << ty
-              << ") yaw " << yaw << " " << phase;
+      message << label << (turn_blocked ? ": occupied turn clearance at (" :
+                                         ": occupied target-pose clearance at (")
+              << tx << ", " << ty << ") yaw " << yaw << " " << phase;
       status(message.str());
       return true;
     };
-    if (occupied_survey_pose("before approach")) return false;
+    if (occupied_survey("before approach")) return false;
     move_base_msgs::MoveBaseGoal goal;
     goal.target_pose.header.frame_id = "map";
     goal.target_pose.header.stamp = ros::Time::now();
@@ -774,10 +784,11 @@ class SimCollab {
       while (ros::ok() && ros::Time::now() < deadline) {
         const auto now = ros::Time::now();
         const auto state = move_base_client_.getState();
-        if (state == actionlib::SimpleClientGoalState::SUCCEEDED) { done = true; break; }
-        if (last_survey_check.isZero() || (now - last_survey_check).toSec() >= 0.5) {
+        const bool arrived = state == actionlib::SimpleClientGoalState::SUCCEEDED;
+        if (arrived && survey_check != SurveyCheck::TargetPoseAndTurnSpace) { done = true; break; }
+        if (arrived || last_survey_check.isZero() || (now - last_survey_check).toSec() >= 0.5) {
           last_survey_check = now;
-          if (occupied_survey_pose("during approach")) {
+          if (occupied_survey(arrived ? "at arrival" : "during approach")) {
             if (!state.isDone()) {
               move_base_client_.cancelGoal();
               if (!move_base_client_.waitForResult(ros::Duration(2.0))) {
@@ -788,6 +799,7 @@ class SimCollab {
             return false;
           }
         }
+        if (arrived) { done = true; break; }
         const Pose6 base = poseOf(robot_);
         ros::Time last_cmd;
         { std::lock_guard<std::mutex> lock(mtx_); last_cmd = last_cmd_stamp_; }
@@ -1387,15 +1399,19 @@ class SimCollab {
       entrance_stalled_ = false;
       visited.push_back(station);
       const double x = station.first, y = station.second;
+      // The outer pocket can fit a target yaw but trap the turn from the
+      // approach heading. Do not apply its full-turn test to other viewpoints.
+      const auto check = station == outer_view ? SurveyCheck::TargetPoseAndTurnSpace :
+                                                 SurveyCheck::TargetPose;
       for (double yaw : bearings) {
         if (!move_base_client_.getState().isDone()) return false;
         if (!canPlanTo(x, y, yaw)) continue;
-        bool pose_blocked = false;
-        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, true,
-                       &pose_blocked)) {
+        SurveyBlock blocked;
+        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
-          if (pose_blocked) continue;
+          if (blocked == SurveyBlock::TurnSpace) return false;
+          if (blocked == SurveyBlock::TargetPose) continue;
           const Pose6 stopped = poseOf(robot_);
           if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12) break;
         }
@@ -1585,9 +1601,9 @@ class SimCollab {
     return SurveyTurnSpace::Clear;
   }
 
-  bool surveyTurnClear(double x, double y) {
+  SurveyTurnSpace surveyTurnSpace(double x, double y) {
     const auto map = freshLocalCostmap();
-    if (!map) return false;
+    if (!map) return SurveyTurnSpace::Unobserved;
     const auto& info = map->info;
     const double radius = 0.31;
     const double step = info.resolution;
@@ -1596,16 +1612,24 @@ class SimCollab {
     const int right = std::floor((x + radius - ox) / step);
     const int bottom = std::floor((y - radius - oy) / step);
     const int top = std::floor((y + radius - oy) / step);
-    if (left < 0 || bottom < 0 || right >= static_cast<int>(info.width) ||
-        top >= static_cast<int>(info.height)) return false;
-    for (int iy = bottom; iy <= top; ++iy) {
-      for (int ix = left; ix <= right; ++ix) {
+    const int width = static_cast<int>(info.width), height = static_cast<int>(info.height);
+    bool observed = left >= 0 && bottom >= 0 && right < width && top < height;
+    // The visible part can prove blockage, but only full coverage can prove clearance.
+    for (int iy = std::max(0, bottom); iy <= std::min(top, height - 1); ++iy) {
+      for (int ix = std::max(0, left); ix <= std::min(right, width - 1); ++ix) {
         const double dx = ox + (ix + 0.5) * step - x;
         const double dy = oy + (iy + 0.5) * step - y;
-        if (std::hypot(dx, dy) < radius && map->data[iy * info.width + ix] >= 100) return false;
+        if (std::hypot(dx, dy) >= radius) continue;
+        const int cost = map->data[iy * info.width + ix];
+        if (cost >= 100) return SurveyTurnSpace::Blocked;
+        if (cost < 0) observed = false;
       }
     }
-    return true;
+    return observed ? SurveyTurnSpace::Clear : SurveyTurnSpace::Unobserved;
+  }
+
+  bool surveyTurnClear(double x, double y) {
+    return surveyTurnSpace(x, y) == SurveyTurnSpace::Clear;
   }
 
   bool clearBaseMotion(const Pose6& base, double dx, double dy,
