@@ -18,6 +18,10 @@ v56 正式随机验收在首个全新布局的 Food 终态 `FAIL|Food|warehouse_
 
 172.405 秒到达内侧上游第一点，188.609 秒第二上游点中止。其后多个观察点无法完成。213.501 秒位于 `(0.51005, -2.44063)` 时原地朝向复检，仍未读到食品标牌；217.924 秒结束 OCR 搜索。离线检查该局 188.282 秒局部代价图时，固定点 `(1.02, -1.91)` 朝向 `-1.57 rad` 的足迹净空复算为正约 0.102 m，但 v56 的朝向无关 0.31 m 圆形筛查仍将此点判为被占用。该差异表明本次早期筛查过于保守；复算是记录快照分析，不是同步控制测量。必须按实际候选朝向处理筛查，并保留局部规划器的在线扫掠碰撞约束，之后重新验证。 [188.282 秒代价图快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/parking-capture/188.282.json) · [任务状态时序](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/Food/audit.log)
 
+# v57 固定布局 A：标牌可见，仓库接近导航失败
+
+回放 v56 首个全新布局的原始道具布置和自然出生点。v57 按每个候选 yaw 检查矩形底盘足迹后，于 203.724 仿真秒抵达 `(1.02, -1.91)`，204.324 秒底盘 OCR 以 0.999937 置信度读到食品标牌。随后五个由原有安全检查给出的入库接近目标均被 `move_base` 中止，245.820 秒原生终态为 `FAIL|Food|nav_warehouse`，落点未发生；该回放退出码 1，不能算通过。墙锥接触为 0。 [回放与失败日志](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz) · [逐项审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v57-layoutA.HgCbfz/Food/audit.log)
+
 # 2026-11-24 v55 正式 random2
 
 正式候选 `v55`（`23e0706`）。三局都用同一份 random2 道具记录和自然出生点，各通过原始 Food WAV 与 Vosk 接单一次。单位为仿真秒 / 墙钟秒。
