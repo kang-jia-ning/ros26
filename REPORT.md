@@ -1,3 +1,15 @@
+# 2026-11-24 v55 固定故障布局回放
+
+功能版本 `v55`（`23e0706`）。回放 v54 首个全新布局的原始道具布置，保留自然出生点，同一次启动按 Food → Daily_Necessities → Electronics 各播放一次原始语音。v54 在该布局严格 0/2，日用品卡在内侧入口，电子产品未接单；v55 严格 **3/3**。单位为仿真秒 / 墙钟秒。
+
+| 品类 | 取货导航 | 找标牌 | 入库 | 停稳到夹稳 | 整单 | 落点误差 m |
+|---|---:|---:|---:|---:|---:|---:|
+| [Food](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v55-layout1.bJUs7d/Food/result.json) | 42.800 / 137.497 | 17.500 / 67.092 | 4.751 / 18.249 | 22.281 / 75.033 | 131.766 / 455.745 | 0.03993 |
+| [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v55-layout1.bJUs7d/Daily_Necessities/result.json) | 24.900 / 84.353 | 70.346 / 269.177 | 6.101 / 23.485 | 21.697 / 74.140 | 170.780 / 623.928 | 0.06467 |
+| [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v55-layout1.bJUs7d/Electronics/result.json) | 17.500 / 60.215 | 19.960 / 78.013 | 3.851 / 14.951 | 20.298 / 69.861 | 106.962 / 388.058 | 0.03981 |
+
+v55 在进入内侧通道前用新鲜局部代价地图检查中央窄带，发现致命占用时先走外侧观察点；也会在内侧路口复查，未改变碰撞余量。日用品在 292.947 秒走了外侧优先分支，之后从另一观察点于 363.293 秒确认日用品标牌。三单均有正确的原生 `done` 与 `announce`，按各自 OCR 中心复算落点，墙锥接触全程覆盖且为 0，11 项保护哈希一致，进程干净退出、退出码 0。实际入口恢复 0 次，不能作为第二次 `outer-upstream` 或两次耗尽的证据；本次也不计入全新布局验收。 [三单完整证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v55-layout1.bJUs7d) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/summary-v55-repair.log)
+
 # 2026-11-24 v54 正式复跑
 
 功能版本 `v54`（`a55672b`）。正式 random2 均用同一固定道具布局、自然出生点、原始 Food WAV，通过私有麦克风和 Vosk 各接单一次。单位为仿真秒 / 墙钟秒。
