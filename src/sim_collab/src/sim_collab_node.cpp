@@ -98,7 +98,9 @@ class SimCollab {
     category_cn_["Electronics"] = "电子产品区";
 
     travel_pose_ = {0.0, 0.0, 0.0, 0.0, 0.0};
-    approach_pose_ = {0.0, 1.20, 0.0, 1.75, -0.27};
+    // Keep the open fingers above the lidar during base centering.
+    // Shoulder plus wrist pitch still sums to 2.95 rad.
+    approach_pose_ = {0.0, 1.08, 0.0, 1.87, -0.27};
     carry_pose_ = {0.0, 0.55, -0.20, -0.30, 1.30};
     placement_approach_pose_ = {0.0, 1.20, -0.20, -0.30, 1.30};
     // Leave clearance under the open fingertip collision meshes.
@@ -2264,7 +2266,7 @@ class SimCollab {
         const bool high_descent = world.z() < -0.065 && world.z() < desired_dz;
         const double delta = clampv((desired_dz - world.z()) / 0.40,
                                     -0.012, high_descent ? 0.034 : 0.016);
-        const double shoulder = clampv(arm_pose[1] + delta, 1.16, 1.73);
+        const double shoulder = clampv(arm_pose[1] + delta, approach_pose_[1], 1.73);
         if (std::abs(shoulder - arm_pose[1]) < 0.0005) break;
         arm_pose[1] = shoulder;
         arm_pose[3] = pitch - shoulder;
