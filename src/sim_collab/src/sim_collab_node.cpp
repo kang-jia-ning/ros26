@@ -718,19 +718,22 @@ class SimCollab {
   /// 取货由 TCP 闭环对位吸收，泊库由 rotateTo 尽力对齐。
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
                   double timeout = 420.0, bool watch_entrance = false,
-                  bool check_survey_turn = false) {
+                  bool check_survey_pose = false, bool* survey_pose_blocked = nullptr) {
+    if (survey_pose_blocked) *survey_pose_blocked = false;
     if (!use_move_base_ || !move_base_client_.waitForServer(ros::Duration(5.0))) {
       status(label + ": move_base unavailable");
       return false;
     }
-    const auto occupied_survey_turn = [&](const char* phase) {
-      if (!check_survey_turn || surveyTurnSpace(tx, ty) != SurveyTurnSpace::Blocked) return false;
+    const auto occupied_survey_pose = [&](const char* phase) {
+      if (!check_survey_pose || surveyPoseSpace(tx, ty, yaw) != SurveyTurnSpace::Blocked) return false;
+      if (survey_pose_blocked) *survey_pose_blocked = true;
       std::ostringstream message;
-      message << label << ": occupied turn clearance at (" << tx << ", " << ty << ") " << phase;
+      message << label << ": occupied target-pose clearance at (" << tx << ", " << ty
+              << ") yaw " << yaw << " " << phase;
       status(message.str());
       return true;
     };
-    if (occupied_survey_turn("before approach")) return false;
+    if (occupied_survey_pose("before approach")) return false;
     move_base_msgs::MoveBaseGoal goal;
     goal.target_pose.header.frame_id = "map";
     goal.target_pose.header.stamp = ros::Time::now();
@@ -762,21 +765,25 @@ class SimCollab {
       std::deque<Sample> window;
       auto deadline = ros::Time::now() + ros::Duration(timeout);
       ros::Time resend_after;
+      ros::Time last_survey_check;
       const double stall_seconds = watch_pickup ? 8.0 : 15.0;
       ros::Rate rate(10.0);
       while (ros::ok() && ros::Time::now() < deadline) {
         const auto now = ros::Time::now();
         const auto state = move_base_client_.getState();
         if (state == actionlib::SimpleClientGoalState::SUCCEEDED) { done = true; break; }
-        if (occupied_survey_turn("during approach")) {
-          if (!state.isDone()) {
-            move_base_client_.cancelGoal();
-            if (!move_base_client_.waitForResult(ros::Duration(2.0))) {
-              status(label + ": survey goal cancellation not acknowledged");
+        if (last_survey_check.isZero() || (now - last_survey_check).toSec() >= 0.5) {
+          last_survey_check = now;
+          if (occupied_survey_pose("during approach")) {
+            if (!state.isDone()) {
+              move_base_client_.cancelGoal();
+              if (!move_base_client_.waitForResult(ros::Duration(2.0))) {
+                status(label + ": survey goal cancellation not acknowledged");
+              }
             }
+            stopBase();
+            return false;
           }
-          stopBase();
-          return false;
         }
         const Pose6 base = poseOf(robot_);
         ros::Time last_cmd;
@@ -1377,15 +1384,17 @@ class SimCollab {
       entrance_stalled_ = false;
       visited.push_back(station);
       const double x = station.first, y = station.second;
-      if (!canPlanTo(x, y, bearings[0])) return false;
       for (double yaw : bearings) {
         if (!move_base_client_.getState().isDone()) return false;
-        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, yaw == bearings[0])) {
+        if (!canPlanTo(x, y, yaw)) continue;
+        bool pose_blocked = false;
+        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, true,
+                       &pose_blocked)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
+          if (pose_blocked) continue;
           const Pose6 stopped = poseOf(robot_);
-          if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12 ||
-              !surveyTurnClear(x, y)) break;
+          if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12) break;
         }
       }
       return false;
@@ -1513,9 +1522,69 @@ class SimCollab {
 
   enum class SurveyTurnSpace { Unobserved, Clear, Blocked };
 
-  SurveyTurnSpace surveyTurnSpace(double x, double y) {
+  SurveyTurnSpace surveyPoseSpace(double x, double y, double yaw) {
     const auto map = freshLocalCostmap();
     if (!map) return SurveyTurnSpace::Unobserved;
+    const auto& info = map->info;
+    const double step = info.resolution;
+    const double ox = info.origin.position.x, oy = info.origin.position.y;
+    const int width = static_cast<int>(info.width), height = static_cast<int>(info.height);
+    const double cell_pad = 0.5 * step;
+    constexpr double front = 0.19, rear = -0.165, half_width = 0.133;
+    nav_msgs::OccupancyGrid::ConstPtr walls;
+    {
+      std::lock_guard<std::mutex> guard(mtx_);
+      walls = walls_;
+    }
+    if (!walls || walls->header.frame_id != "map" || walls->info.resolution <= 0 ||
+        walls->data.size() != static_cast<size_t>(walls->info.width) * walls->info.height) {
+      return SurveyTurnSpace::Unobserved;
+    }
+    const double radius = std::hypot(front + cell_pad + 0.06, half_width + cell_pad + 0.06);
+    const int left = std::floor((x - radius - ox) / step);
+    const int right = std::floor((x + radius - ox) / step);
+    const int bottom = std::floor((y - radius - oy) / step);
+    const int top = std::floor((y + radius - oy) / step);
+    if (left < 0 || bottom < 0 || right >= width || top >= height) {
+      return SurveyTurnSpace::Unobserved;
+    }
+    const int centre_x = std::floor((x - ox) / step);
+    const int centre_y = std::floor((y - oy) / step);
+    if (map->data[centre_y * width + centre_x] >= 99) return SurveyTurnSpace::Blocked;
+
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    const auto& fixed = walls->info;
+    const int match = std::ceil(0.075 / fixed.resolution);
+    for (int iy = bottom; iy <= top; ++iy) {
+      for (int ix = left; ix <= right; ++ix) {
+        if (map->data[iy * width + ix] < 100) continue;
+        const double wx = ox + (ix + 0.5) * step;
+        const double wy = oy + (iy + 0.5) * step;
+        const int wall_x = std::floor((wx - fixed.origin.position.x) / fixed.resolution);
+        const int wall_y = std::floor((wy - fixed.origin.position.y) / fixed.resolution);
+        bool wall = false;
+        for (int my = wall_y - match; my <= wall_y + match && !wall; ++my) {
+          for (int mx = wall_x - match; mx <= wall_x + match && !wall; ++mx) {
+            wall = walls->info.width > 0 && walls->info.height > 0 &&
+                   mx >= 0 && my >= 0 && mx < static_cast<int>(fixed.width) &&
+                   my < static_cast<int>(fixed.height) &&
+                   walls->data[my * fixed.width + mx] >= 100;
+          }
+        }
+        const double reserve = cell_pad + (wall ? 0.0 : 0.06);
+        const double dx = wx - x, dy = wy - y;
+        const double bx = c * dx + s * dy;
+        const double by = -s * dx + c * dy;
+        const double edge = std::max(std::max(bx - front, rear - bx), std::abs(by) - half_width);
+        if (edge - reserve < 0.0) return SurveyTurnSpace::Blocked;
+      }
+    }
+    return SurveyTurnSpace::Clear;
+  }
+
+  bool surveyTurnClear(double x, double y) {
+    const auto map = freshLocalCostmap();
+    if (!map) return false;
     const auto& info = map->info;
     const double radius = 0.31;
     const double step = info.resolution;
@@ -1524,24 +1593,16 @@ class SimCollab {
     const int right = std::floor((x + radius - ox) / step);
     const int bottom = std::floor((y - radius - oy) / step);
     const int top = std::floor((y + radius - oy) / step);
-    const int width = static_cast<int>(info.width), height = static_cast<int>(info.height);
-    bool observed = left >= 0 && bottom >= 0 && right < width && top < height;
-    // A partially covered turning area can prove blockage, but not clearance.
-    for (int iy = std::max(0, bottom); iy <= std::min(top, height - 1); ++iy) {
-      for (int ix = std::max(0, left); ix <= std::min(right, width - 1); ++ix) {
-        const double from_x = ox + (ix + 0.5) * step - x;
-        const double from_y = oy + (iy + 0.5) * step - y;
-        if (std::hypot(from_x, from_y) >= radius) continue;
-        const int cost = map->data[iy * info.width + ix];
-        if (cost >= 100) return SurveyTurnSpace::Blocked;
-        if (cost < 0) observed = false;
+    if (left < 0 || bottom < 0 || right >= static_cast<int>(info.width) ||
+        top >= static_cast<int>(info.height)) return false;
+    for (int iy = bottom; iy <= top; ++iy) {
+      for (int ix = left; ix <= right; ++ix) {
+        const double dx = ox + (ix + 0.5) * step - x;
+        const double dy = oy + (iy + 0.5) * step - y;
+        if (std::hypot(dx, dy) < radius && map->data[iy * info.width + ix] >= 100) return false;
       }
     }
-    return observed ? SurveyTurnSpace::Clear : SurveyTurnSpace::Unobserved;
-  }
-
-  bool surveyTurnClear(double x, double y) {
-    return surveyTurnSpace(x, y) == SurveyTurnSpace::Clear;
+    return true;
   }
 
   bool clearBaseMotion(const Pose6& base, double dx, double dy,
