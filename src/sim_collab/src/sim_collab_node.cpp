@@ -1149,7 +1149,10 @@ class SimCollab {
     return false;
   }
 
-  bool navigateToPickup(const std::string& category, Pose6& cube) {
+  using PickupStations = std::vector<std::pair<int, double>>;
+
+  bool navigateToPickup(const std::string& category, Pose6& cube,
+                        PickupStations& attempted, const Pose6* blocked_pose = nullptr) {
     if (!make_plan_.waitForExistence(ros::Duration(5.0)) ||
         !waitForLocalCostmap(3.0)) {
       status("pick spot: planning service or fresh local costmap unavailable");
@@ -1158,7 +1161,6 @@ class SimCollab {
     const double door = std::atan2(-1.25 - cube.y, -0.965 - cube.x);
     const int offsets[] = {0, 15, -15, 30, -30, 45, -45, 60, -60,
                            75, -75, 90, -90, 135, -135, 180};
-    std::vector<std::pair<int, double>> attempted;
     std::string why;
     // Prefer a pose with an extra 25 mm around the checked swept footprint
     // to absorb navigation error. The second pass still checks the full
@@ -1174,6 +1176,9 @@ class SimCollab {
           station.y = cube.y + distance * std::sin(approach);
           station.yaw = wrapAngle(approach + PI);
           station.ok = true;
+          if (blocked_pose && std::hypot(station.x - blocked_pose->x, station.y - blocked_pose->y) < 0.14) {
+            continue;
+          }
           if (!pickupReserveClear(station, cube, buffer, &why) ||
               !canPlanTo(station.x, station.y, station.yaw)) continue;
           if (attempted.size() == 3) {
@@ -2145,7 +2150,8 @@ class SimCollab {
     return false;
   }
 
-  bool alignAndClose(const Pose6& initial_cube) {
+  bool alignAndClose(const Pose6& initial_cube, bool& corridor_blocked) {
+    corridor_blocked = false;
     const Pose6 base_at_start = poseOf(robot_);
     if (!base_at_start.ok || !initial_cube.ok) return false;
 
@@ -2289,6 +2295,7 @@ class SimCollab {
             if (!waitForLocalCostmap(3.0, ros::Time::now())) return false;
             continue;
           }
+          corridor_blocked = reason.find("occupied cell ") == 0 || reason.find("unknown cell ") == 0;
           status("grasp: base alignment stopped: " + reason);
           return false;
         }
@@ -2315,7 +2322,8 @@ class SimCollab {
       ros::Duration(2.2).sleep();
 
       Pose6 cube_pose;
-      if (!discoverPickup(category, cube_pose) || !navigateToPickup(category, cube_pose)) {
+      PickupStations attempted_stations;
+      if (!discoverPickup(category, cube_pose) || !navigateToPickup(category, cube_pose, attempted_stations)) {
         failPick(category);
         return;
       }
@@ -2323,18 +2331,44 @@ class SimCollab {
       status("base stopped at pick spot");
       status("opening gripper and extending arm to the grasp pose");
       gripper(1.30);
-      bool secured = alignAndClose(cube_pose);
+      bool corridor_blocked = false;
+      const Pose6 first_grasp_station = poseOf(robot_);
+      bool secured = alignAndClose(cube_pose, corridor_blocked);
       if (!secured) {
         gripper(1.30);
+        if (corridor_blocked) {
+          std::lock_guard<std::mutex> guard(joint_mtx_);
+          observation_target_ = travel_pose_;
+          observation_within_since_ = ros::Time();
+        }
         arm(travel_pose_, 2.0);
         ros::Duration(2.2).sleep();
         Pose6 retry;
         const Pose6 base = poseOf(robot_);
-        if (waitForStoppedBase() && readVisualCube(category, retry) &&
-            std::hypot(retry.x - cube_pose.x, retry.y - cube_pose.y) < 0.055 &&
-            pickupReserveClear(base, retry, 0.0)) {
+        bool retry_ready = waitForStoppedBase() && readVisualCube(category, retry) &&
+            std::hypot(retry.x - cube_pose.x, retry.y - cube_pose.y) < 0.055;
+        if (retry_ready && corridor_blocked) {
+          bool arm_retracted;
+          {
+            std::lock_guard<std::mutex> guard(joint_mtx_);
+            const double age = (ros::Time::now() - joint_stamp_).toSec();
+            arm_retracted = age >= 0 && age <= 0.15 && !observation_within_since_.isZero() &&
+                (joint_stamp_ - observation_within_since_).toSec() >= 0.5;
+            observation_target_.clear();
+          }
+          if (arm_retracted && first_grasp_station.ok && graspState() != "GRASPING") {
+            status("grasp: looking for a different checked pickup station after blocked alignment");
+            retry_ready = navigateToPickup(category, retry, attempted_stations, &first_grasp_station);
+          } else {
+            status("grasp: cannot confirm safe departure from the first pickup station");
+            retry_ready = false;
+          }
+        } else if (retry_ready) {
+          retry_ready = pickupReserveClear(base, retry, 0.0);
+        }
+        if (retry_ready) {
           status("grasp: retrying with a new camera observation");
-          secured = alignAndClose(retry);
+          secured = alignAndClose(retry, corridor_blocked);
         }
       }
       if (!secured) {
