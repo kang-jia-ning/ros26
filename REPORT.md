@@ -1,3 +1,9 @@
+# 2026-11-24 v61 固定布局 B：严格 0/2，外侧观察点转身受阻
+
+同次启动整场退出码 **1**，干净退出且无残留，11 项保护哈希一致，两单墙锥接触均为 **0**。Food 原生 `OK|Food|食品区`，整单 178.344 仿真秒，落点误差 0.03074 m；因整场退出码非零，不计严格通过。日用品 397.647 仿真秒原生 `FAIL|Daily_Necessities|warehouse_ocr`，整单 121.631 仿真秒，无落点。电子产品未接单；v61 正式序列和入口恢复诊断未启动。 [整场证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutB.RVC1pz) · [严格门控日志](/home/ucar/gazebo_evidence/round33-20261118/v61-gated-series.log)
+
+日用品 329.783 秒派外侧 `(1.15,-2.65)`、`yaw=-1.57`，346.283 秒中止；346.388 秒以目标 `yaw=0` 在 `(1.13409,-2.66167)` 到位，后续 `1.57/2.05/π` 目标中止。368.924 秒改派 `(1.02,-1.91)`，车辆仍困在约 `(1.128,-2.632,0.323 rad)`。同布置的历史快照复算显示，`yaw=-1.57` 的名义目标矩形可有 +0.0568 m 净空，但从实际抵达的约 +0.048 rad 朝目标转过约 0.125 rad 后，便遇到 cone_13 附近的占用。目标姿态净空不代表有可达的转向路径。v56 在该点用 0.31 m 转身区拒绝已知占用，布局 B 3/3；对布局 A 的内侧 `(1.02,-1.91)` 全局恢复圆形门控则会误挡可用朝向。下一改动应仅对外侧固定点检查已知转身区占用，并保留其他点的逐朝向矩形检查。 [v61 日用品审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutB.RVC1pz/Daily_Necessities/audit.log) · [同布局历史快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v55-r2.zMinRJ/parking-capture/398.483.json) · [v56 固定布局 B](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1)
+
 # 2026-11-24 v61：驶离前同时筛选转向和直行
 
 v60 日用品从 `(1.13356,-1.88267,1.98934)` 转向 `-1.57074 rad`；382.598 秒卡在原地 `-2.32584 rad`。五帧复算中，原方向 0.20 m 前行在 379.582 秒只有约 0.012 m 协同扫掠净空，不够新增 0.025 m 保留量；382.598 秒附近 `(0.8125,-1.9625)` 的 cone_15 观测格让剩余转向的跟踪器净空变为约 −0.010 m。同时在 379.582 秒的起始姿态，候选 `-0.785 rad` 的转向约 +0.024 m、0.27 m 前行约 +0.103 m 跟踪器净空。因此，先选预计直行不安全的方向可能把底盘朝向送入转身死角。 [复算数据](/home/ucar/gazebo_evidence/round33-20261118/v60-layoutA-exit-forensics/turn-clearance.json)
@@ -14,7 +20,7 @@ v60 日用品从 `(1.13356,-1.88267,1.98934)` 转向 `-1.57074 rad`；382.598 �
 | [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L/Daily_Necessities/result.json) | 13.502 / 46.052 | 58.290 / 228.561 | 2.452 / 9.647 | 22.417 / 77.095 | 143.608 / 533.400 | 0.02565 |
 | [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L/Electronics/result.json) | 16.001 / 54.918 | 51.060 / 201.806 | 2.851 / 11.356 | 21.175 / 72.522 | 137.348 / 511.205 | 0.02949 |
 
-Food 于 204.652 秒尝试前向绕行，205.727 秒被实时检查中断；用原 `move_base` 于 220.330 秒到站，不能算完整绕行已通过。日用品于 400.643 秒拒绝原驶离方向：占用格 `(1.1625,-2.3375)` 在前行 0.175 m 处进入复检扫掠。改向后 403.935 秒驶离到位、404.454 秒 `OK`。该固定回放不计入全新布局。串行驱动已启动布局 B；仅 A、B 两组均过才开启正式序列。 [整场证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/closed-repair-v61-layoutA-summary.log)
+Food 于 204.652 秒尝试前向绕行，205.727 秒被实时检查中断；用原 `move_base` 于 220.330 秒到站，不能算完整绕行已通过。日用品于 400.643 秒拒绝原驶离方向：占用格 `(1.1625,-2.3375)` 在前行 0.175 m 处进入复检扫掠。改向后 403.935 秒驶离到位、404.454 秒 `OK`。该固定回放不计入全新布局。 [整场证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutA.3L7h1L) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/closed-repair-v61-layoutA-summary.log)
 
 # 2026-11-24 v60：在进站前检查绕行
 
