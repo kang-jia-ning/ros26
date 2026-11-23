@@ -31,7 +31,7 @@
     <param name="planner_frequency" value="3.0"/>
     <param name="recovery_behavior_enabled" value="false"/>
     <param name="controller_patience" value="5.0"/>
-    <param name="CollabLocalPlanner/max_speed" value="0.42"/>
+    <param name="CollabLocalPlanner/max_speed" value="0.52"/>
     <param name="local_costmap/always_send_full_costmap" value="true"/>
     <param name="local_costmap/obstacle_layer/laser_scan_sensor/topic" value="/scan_nav"/>
     <param name="global_costmap/obstacle_layer/laser_scan_sensor/topic" value="/scan_nav"/>
