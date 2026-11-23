@@ -2029,7 +2029,7 @@ class SimCollab {
         const double c = std::cos(base.yaw), s = std::sin(base.yaw);
         const double vx = c * dx + s * dy, vy = -s * dx + c * dy;
         if (vx < 0 || !checkForwardSegment(base, target, false)) break;
-        const double gain = std::min(1.6, 0.10 / distance);
+        const double gain = std::min(1.85, 0.19 / distance);
         // The entire remaining line was checked. Even a command held for
         // PoseDrive's 0.5 s timeout stays within that line.
         cmd.linear.x = gain * vx;
