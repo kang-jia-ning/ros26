@@ -1298,12 +1298,50 @@ class SimCollab {
     const std::vector<Station> outer_upstream{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
     const Station inner_view{0.60, -2.15};
     const Station outer_view{1.15, -2.65};
+    const auto inner_centre_blocked = [&] {
+      const auto map = freshLocalCostmap();
+      if (!map) return false;
+      const auto& info = map->info;
+      const auto& entry = inner_upstream.front();
+      const auto& exit = inner_upstream.back();
+      const double x0 = entry.first, y0 = entry.second;
+      const double x1 = exit.first, y1 = exit.second;
+      const double length = std::hypot(x1 - x0, y1 - y0);
+      const double ux = (x1 - x0) / length, uy = (y1 - y0) / length;
+      constexpr double centre_width = 0.07;
+      const double res = info.resolution;
+      const double ox = info.origin.position.x, oy = info.origin.position.y;
+      const auto index = [res](double point, double origin) {
+        return static_cast<int>(std::floor((point - origin) / res));
+      };
+      const int left = std::max(0, index(std::min(x0, x1) - centre_width, ox));
+      const int right = std::min(static_cast<int>(info.width) - 1,
+                                 index(std::max(x0, x1) + centre_width, ox));
+      const int bottom = std::max(0, index(std::min(y0, y1) - centre_width, oy));
+      const int top = std::min(static_cast<int>(info.height) - 1,
+                               index(std::max(y0, y1) + centre_width, oy));
+      for (int iy = bottom; iy <= top; ++iy) {
+        for (int ix = left; ix <= right; ++ix) {
+          if (map->data[iy * info.width + ix] < 100) continue;
+          const double dx = ox + (ix + 0.5) * res - x0;
+          const double dy = oy + (iy + 0.5) * res - y0;
+          const double along = ux * dx + uy * dy;
+          if (along >= 0.15 && along <= length - 0.15 &&
+              std::abs(ux * dy - uy * dx) <= centre_width) return true;
+        }
+      }
+      return false;
+    };
     const auto navigate_upstream = [&](const std::vector<Station>& upstream, const std::string& label) {
       for (size_t i = 0; i < upstream.size(); ++i) {
         const auto& point = upstream[i];
         const double yaw = i + 1 == upstream.size() ? 0.0 : -PI/2;
         const std::string waypoint = label + " " + std::to_string(i + 1);
         entrance_stalled_ = false;
+        if (label == "warehouse initial upstream" && i > 0 && inner_centre_blocked()) {
+          status("warehouse entrance: inner corridor blocked after reaching the junction");
+          return false;
+        }
         if (!canPlanTo(point.first, point.second, yaw) ||
             !moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true)) {
           status(waypoint + ": failed");
@@ -1369,13 +1407,20 @@ class SimCollab {
     // the aisle so we stay clear of the eastward dead end while carrying.
     if (start.ok && start.x <= inner_upstream.front().first &&
         start.y >= inner_upstream.front().second && freshLocalCostmap()) {
-      if (navigate_upstream(inner_upstream, "warehouse initial upstream") &&
+      if (!inner_centre_blocked() && navigate_upstream(inner_upstream, "warehouse initial upstream") &&
           observe_with_recovery(inner_view)) return true;
       if (recovery_exhausted) return false;
       if (!move_base_client_.getState().isDone()) {
         stopBase();
         status("warehouse initial upstream: previous navigation goal still active; stopped");
         return false;
+      }
+      // A known cone across the inner connector is a route choice, not a
+      // relaxation of the footprint or TCP checks on the alternate route.
+      if (inner_centre_blocked()) {
+        status("warehouse entrance: occupied inner corridor; trying the outer OCR viewpoint first");
+        if (observe_with_recovery(outer_view)) return true;
+        if (recovery_exhausted) return false;
       }
     }
     const Station initial[] = {{1.02, -1.91}, inner_view, outer_view};
