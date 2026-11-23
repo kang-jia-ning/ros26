@@ -10,6 +10,18 @@
 
 连续 **3/3** 严格通过：原生终态和播报正确、同单 OCR 中心复算落点在 0.25 m 内、接触心跳覆盖全程且墙锥接触为 0、退出干净、11 项保护文件哈希一致。三局都低于 140.991 仿真秒；平均 138.962 秒，比历史 v41 的 211.486 秒缩短 34.29%。落点平均 0.03356 m；R3 小于 v41 唯一成功样本的 0.01481 m，R1 和 R2 大于该样本，不能据此认定精度不退化。全新布局与恢复诊断分别验收。 [正式串行驱动日志](/home/ucar/gazebo_evidence/round33-20261118/v55-final-series.log)
 
+## v55 全新随机布局 A
+
+自然出生点、未回放道具，一次启动内按 Food → Daily_Necessities → Electronics 播放原 WAV。严格 **3/3**，墙锥接触均为 0，保护哈希一致，干净退出且退出码 0。单位为仿真秒 / 墙钟秒。
+
+| 品类 | 取货导航 | 找标牌 | 入库 | 停稳到夹稳 | 整单 | 落点误差 m |
+|---|---:|---:|---:|---:|---:|---:|
+| [Food](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v55-r1.gYeK93/Food/result.json) | 45.901 / 150.226 | 62.730 / 245.055 | 3.301 / 12.967 | 22.641 / 75.540 | 178.620 / 643.273 | 0.02678 |
+| [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v55-r1.gYeK93/Daily_Necessities/result.json) | 12.201 / 40.337 | 38.228 / 142.456 | 4.401 / 16.303 | 20.777 / 69.201 | 119.321 / 423.984 | 0.04811 |
+| [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v55-r1.gYeK93/Electronics/result.json) | 14.201 / 47.332 | 33.636 / 127.167 | 8.885 / 33.772 | 22.694 / 76.145 | 131.557 / 467.198 | 0.03015 |
+
+三单改用备选标牌观察点，未执行入口倒车。电子产品驶离前两次复检发现底盘扫掠中的占用格，未发对应直行指令，第三个方向通过并驶离。 [布局与原始日志](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v55-r1.gYeK93)
+
 # 2026-11-24 v55 固定故障布局回放
 
 功能版本 `v55`（`23e0706`）。回放 v54 首个全新布局的原始道具布置，保留自然出生点，同一次启动按 Food → Daily_Necessities → Electronics 各播放一次原始语音。v54 在该布局严格 0/2，日用品卡在内侧入口，电子产品未接单；v55 严格 **3/3**。单位为仿真秒 / 墙钟秒。
