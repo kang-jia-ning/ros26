@@ -1,3 +1,9 @@
+# 2026-11-24 v62：检查外侧 OCR 观察点的转身区
+
+功能候选 `v62`（`72801ba`）仅对外侧固定点 `(1.15,-2.65)` 增加 0.31 m 转身区否决检查。下发前、途中每 0.5 仿真秒及到位时复查；新鲜局部代价图的可见范围内确认致命占用即取消该站位，不再遍历同点朝向，也不进入入口停滞倒车。未知格、图外和陈旧观测本身既不证明占用，也不证明净空。保留逐朝向矩形门控及 v61 的停车/驶离检查，不改碰撞余量。 [源码](/home/ucar/gazebo_ws/src/sim_collab/src/sim_collab_node.cpp) · [构建通过](/home/ucar/gazebo_evidence/round33-20261118/v62-build.log)
+
+首次驱动宿主退出时，固定布局尚未应用、原 WAV 未播放；不计验收分母，已用原清理脚本验证无残留并保留记录。用独立会话重启，固定布局 B 已应用、车辆保留自然出生点，Food 原 WAV 已播放一次。门控顺序 **固定 B → 固定 A → 正式 random2 三局 → 两个全新布局各三单 → 独立入口恢复/耗尽诊断**。固定 B、A 各须严格 3/3 才开正式组；首个严格失败即停止正式序列，诊断不计正式分母。以下运行截至记录时尚未验收完成。 [未计分启动](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB.13jw85/not-scored.txt) · [固定 B 原始目录](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1) · [串行门控日志](/home/ucar/gazebo_evidence/round33-20261118/v62-gated-series-relaunch.log)
+
 # 2026-11-24 v61 固定布局 B：严格 0/2，外侧观察点转身受阻
 
 同次启动整场退出码 **1**，干净退出且无残留，11 项保护哈希一致，两单墙锥接触均为 **0**。Food 原生 `OK|Food|食品区`，整单 178.344 仿真秒，落点误差 0.03074 m；因整场退出码非零，不计严格通过。日用品 397.647 仿真秒原生 `FAIL|Daily_Necessities|warehouse_ocr`，整单 121.631 仿真秒，无落点。电子产品未接单；v61 正式序列和入口恢复诊断未启动。 [整场证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v61-layoutB.RVC1pz) · [严格门控日志](/home/ucar/gazebo_evidence/round33-20261118/v61-gated-series.log)
