@@ -152,20 +152,22 @@ class RobotSelfFilter:
                 if cross_sections is None:
                     return
                 self.section_cache[key] = cross_sections
-            sections.extend(self.section_cache[key])
+            if self.section_cache[key]:
+                sections.append(np.concatenate(self.section_cache[key]))
         cutoff = scan.header.stamp.to_nsec() - int(1e9)
         self.section_cache = {key: value for key, value in self.section_cache.items() if key >= cutoff}
         own = np.zeros(len(ranges), dtype=bool)
         if sections and candidates.any():
-            shape = np.concatenate(sections)
-            errors = np.full(int(candidates.sum()), np.inf)
-            # Joint-state publication discretizes a moving mesh silhouette.
-            # A 0.025 rad allowance is 4 mm at the observed 16 cm arm surface.
-            for delta in (-0.025, -0.0125, 0.0, 0.0125, 0.025):
-                ray_angles = angles[candidates] + delta
-                rays = np.column_stack((np.cos(ray_angles), np.sin(ray_angles)))
-                predicted = self_ranges(rays, shape)
-                errors = np.minimum(errors, np.abs(ranges[candidates] - predicted))
+            measured = ranges[candidates]
+            errors = np.full_like(measured, np.inf)
+            # Compare the nearest hit at each sampled instant. Combining the
+            # meshes first lets a nearer link from another instant hide a
+            # valid, farther self hit at the time of acquisition.
+            ray_angles = angles[candidates, None] + np.array([-0.025, -0.0125, 0.0, 0.0125, 0.025])
+            rays = np.stack((np.cos(ray_angles), np.sin(ray_angles)), axis=-1).reshape(-1, 2)
+            for shape in sections:
+                predicted = self_ranges(rays, shape).reshape(-1, 5)
+                errors = np.minimum(errors, np.abs(measured[:, None] - predicted).min(axis=1))
             # Match the surface within five standard deviations of the 1 cm
             # range noise. Rays occluded by the robot never clear behind it.
             own[candidates] = errors <= 0.050
