@@ -12,6 +12,12 @@
 
 三单分别在 184.547、297.662、418.349 仿真秒因转身区占用取消驶往 `(1.15, -2.65)`，之后在 `(1.02, -1.91)` 附近取得所需底盘 OCR。日用品于 312.846 秒确认标牌，350.517 秒原生报 `OK`。三单均有正确原生终态与播报、同单 OCR 中心落点复算、全程接触覆盖且墙锥接触为 0。11 项保护哈希一致、进程干净退出、退出码 0。入口倒车恢复 0 次。本组只验证固定故障布局，不计入全新布局或恢复诊断。 [回放原始证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v56-layoutB.KVZrd1) · [严格汇总](/home/ucar/gazebo_evidence/round33-20261118/closed-repair-v56-layoutB-summary.log)
 
+# v56 全新随机布局 A：Food 仓库 OCR 失败
+
+v56 正式随机验收在首个全新布局的 Food 终态 `FAIL|Food|warehouse_ocr` 后停止，严格 0/1；同场日用品和电子产品未接单，本次未启动第二个全新布局。Food 的取货阶段完成，但未取得仓库 OCR，也没有落点。墙锥接触为 0，进程干净退出，11 项保护哈希一致。 [布局与完整原始证据](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix) · [严格索引](/home/ucar/gazebo_evidence/round33-20261118/attempts.json)
+
+172.405 秒到达内侧上游第一点，188.609 秒第二上游点中止。其后多个观察点无法完成。213.501 秒位于 `(0.51005, -2.44063)` 时原地朝向复检，仍未读到食品标牌；217.924 秒结束 OCR 搜索。离线检查该局 188.282 秒局部代价图时，固定点 `(1.02, -1.91)` 朝向 `-1.57 rad` 的足迹净空复算为正约 0.102 m，但 v56 的朝向无关 0.31 m 圆形筛查仍将此点判为被占用。该差异表明本次早期筛查过于保守；复算是记录快照分析，不是同步控制测量。必须按实际候选朝向处理筛查，并保留局部规划器的在线扫掠碰撞约束，之后重新验证。 [188.282 秒代价图快照](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/parking-capture/188.282.json) · [任务状态时序](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-final-new-v56-r1.AF6Bix/Food/audit.log)
+
 # 2026-11-24 v55 正式 random2
 
 正式候选 `v55`（`23e0706`）。三局都用同一份 random2 道具记录和自然出生点，各通过原始 Food WAV 与 Vosk 接单一次。单位为仿真秒 / 墙钟秒。
