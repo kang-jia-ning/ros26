@@ -103,7 +103,12 @@ class SimCollab {
     // Keep the open fingers above the lidar during base centering.
     // Shoulder plus wrist pitch still sums to 2.95 rad.
     approach_pose_ = {0.0, 1.08, 0.0, 1.87, -0.27};
-    carry_pose_ = {0.0, 0.55, -0.20, -0.30, 1.30};
+    // Carry with the TCP pulled back over the chassis instead of reaching
+    // 0.173 m ahead of it. Forward reach turned the base and TCP sweeps into
+    // a 0.8 m long body, which closed routes through cone fields that the
+    // chassis alone would have cleared. This pose keeps the gripper pitch
+    // within 0.6 deg of the previous carry pose and puts the TCP at x=0.000.
+    carry_pose_ = {0.0, 0.20, -0.96, 0.80, 1.30};
     placement_approach_pose_ = {0.0, 1.20, -0.20, -0.30, 1.30};
     // Leave clearance under the open fingertip collision meshes.
     place_pose_ = {0.0, 2.22, -0.35, -0.30, 1.30};
