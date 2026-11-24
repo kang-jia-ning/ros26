@@ -47,7 +47,8 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     const auto& p = robot.pose.position;
     const auto& goal = plan_.back().pose;
     const double yaw = tf2::getYaw(robot.pose.orientation);
-    const double error = normalized(tf2::getYaw(goal.orientation) - yaw);
+    const double goal_yaw = tf2::getYaw(goal.orientation);
+    const double error = normalized(goal_yaw - yaw);
     const double goal_dist = std::hypot(p.x - goal.position.x, p.y - goal.position.y);
     auto* grid = costmap_->getCostmap();
     boost::unique_lock<costmap_2d::Costmap2D::mutex_t> lock(*grid->getMutex());
@@ -68,25 +69,66 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       return true;
     };
 
+    if (goal_dist >= 0.022 ||
+        std::hypot(goal.position.x - terminal_goal_x_, goal.position.y - terminal_goal_y_) > 0.005 ||
+        std::abs(normalized(goal_yaw - terminal_goal_yaw_)) > 0.005) {
+      terminal_turn_sign_ = 0;
+    }
     if (goal_dist < 0.022) {
       if (std::abs(error) < 0.12) {
+        terminal_turn_sign_ = 0;
         reached_ = true;
         return true;
       }
+      double directed_error = error;
+      constexpr double pi = 3.14159265358979323846;
+      const auto directed = [&](int sign) {
+        return sign * error >= 0 ? error : error + sign * 2 * pi;
+      };
+      const auto complete_turn_clear = [&](double angle) {
+        double margin = 0.15;
+        return checkedTurn(collision, p.x, p.y, yaw, angle, margin);
+      };
+      if (terminal_turn_sign_ != 0) {
+        // Keep the selected direction through replans and the ±pi boundary.
+        // If new scans block it, do not continue into a closed corridor.
+        directed_error = directed(terminal_turn_sign_);
+        if (!complete_turn_clear(directed_error)) {
+          const double other = directed(-terminal_turn_sign_);
+          if (!complete_turn_clear(other)) return false;
+          terminal_turn_sign_ = -terminal_turn_sign_;
+          directed_error = other;
+        }
+      } else if (std::abs(error) >= pi/2 && !complete_turn_clear(error)) {
+        // A clear final footprint does not imply a clear shortest arc. Try
+        // the other direction only if the entire stationary sweep is clear.
+        const int alternate_sign = error > 0 ? -1 : 1;
+        const double other = directed(alternate_sign);
+        if (complete_turn_clear(other)) {
+          terminal_turn_sign_ = alternate_sign;
+          terminal_goal_x_ = goal.position.x;
+          terminal_goal_y_ = goal.position.y;
+          terminal_goal_yaw_ = goal_yaw;
+          directed_error = other;
+          ROS_INFO("CollabLocalPlanner: using checked long terminal turn %.3f rad at (%.3f, %.3f), shortest %.3f rad obstructed",
+                   other, p.x, p.y, error);
+        }
+      }
       // Check the entire turn that a held command can produce in 0.5 s.
       // In tight spots keep the original shorter check available.
-      double step = std::copysign(std::min(std::abs(error), 0.48), error);
+      double step = std::copysign(std::min(std::abs(directed_error), 0.48), directed_error);
       bool safe_turn = swept_turn(step);
       if (!safe_turn && std::abs(step) > 0.30) {
-        step = std::copysign(0.30, error);
+        step = std::copysign(0.30, directed_error);
         safe_turn = swept_turn(step);
       }
       if (!safe_turn) {
         // TCP alignment can absorb a small heading error at a tight standoff.
         reached_ = std::abs(error) <= 0.30 && clear(p.x, p.y, yaw);
+        if (reached_) terminal_turn_sign_ = 0;
         return reached_;
       }
-      cmd.angular.z = std::copysign(2.0 * std::abs(step), error);
+      cmd.angular.z = 2.0 * step;
       return true;
     }
 
@@ -836,6 +878,8 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
   int turn_sign_ = 0;
   double turn_start_x_ = 0, turn_start_y_ = 0;
   double turn_goal_x_ = 0, turn_goal_y_ = 0;
+  int terminal_turn_sign_ = 0;
+  double terminal_goal_x_ = 0, terminal_goal_y_ = 0, terminal_goal_yaw_ = 0;
   bool reached_ = false;
 };
 
