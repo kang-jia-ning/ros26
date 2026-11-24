@@ -1427,9 +1427,12 @@ class SimCollab {
         info << "warehouse entrance: retry " << retries << "/2 candidate " << candidate
              << " after stalled viewpoint (" << station.first << ", " << station.second << ")";
         status(info.str());
-        if (!reverseWarehouseEntrance(retries, candidate)) {
+        // 麦轮优先横移：保持车头朝向就不需要转动净空，窄通道里比倒车更容易成立。
+        // 横移失败才退回原有的「转头 + 倒车」路径。
+        if (!strafeWarehouseEntrance(retries, candidate) &&
+            !reverseWarehouseEntrance(retries, candidate)) {
           recovery_exhausted = true;
-          status(info.str() + ": reverse blocked; safety stop");
+          status(info.str() + ": strafe and reverse both blocked; safety stop");
           return false;
         }
         // Change the approach topology before resending an OCR viewpoint.
@@ -1939,6 +1942,79 @@ class SimCollab {
       rate.sleep();
     }
     stopBase();
+    return false;
+  }
+
+  // 位移一段纯横移，保持车头朝向不变。麦轮可以横移，因此这是窄通道里
+  // 最省空间的一步：不转动车身就不需要额外的转动净空。
+  bool strafeWarehouseEntrance(int attempt, const std::string& candidate) {
+    move_base_client_.cancelAllGoals();
+    if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
+        !move_base_client_.getState().isDone()) { stopBase(); return false; }
+    if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
+    const Pose6 start = poseOf(robot_);
+    geometry_msgs::Point tcp;
+    if (!start.ok || !linkPose(robot_ + "::tcp_link", tcp)) return false;
+    const std::string label = "warehouse entrance: retry " + std::to_string(attempt) +
+                              "/2 candidate " + candidate;
+
+    // 横移方向沿车身左右两侧，取净空更大的那侧；距离梯度下降，直到
+    // 完整扫掠通过为止。只改变平移，不改 yaw。
+    const double lateral[2] = {0.40, -0.40};
+    double dx = 0.0, dy = 0.0;
+    std::string reason;
+    bool found = false;
+    for (double dist : {0.40, 0.30, 0.22, 0.16, 0.10}) {
+      for (double side : lateral) {
+        const double sx = -std::sin(start.yaw) * side;
+        const double sy = std::cos(start.yaw) * side;
+        const double len = std::hypot(sx, sy);
+        const double ux = sx / len * dist, uy = sy / len * dist;
+        if (clearBaseMotion(start, ux, uy, &tcp, &reason)) {
+          dx = ux; dy = uy; found = true; break;
+        }
+      }
+      if (found) break;
+    }
+    if (!found) {
+      status(label + ": strafe blocked by " + reason);
+      return false;
+    }
+    status(label + ": strafing " + std::to_string(std::hypot(dx, dy)) +
+           "m keeping heading " + std::to_string(start.yaw));
+
+    const auto deadline = ros::Time::now() + ros::Duration(12.0);
+    ros::WallRate rate(10.0);
+    while (ros::ok() && ros::Time::now() < deadline) {
+      const Pose6 base = poseOf(robot_);
+      if (!base.ok || !linkPose(robot_ + "::tcp_link", tcp) ||
+          std::abs(wrapAngle(base.yaw - start.yaw)) > 0.08) break;
+      const double ex = start.x + dx - base.x, ey = start.y + dy - base.y;
+      if (std::hypot(ex, ey) < 0.006) {
+        if (!waitForStoppedBase()) return false;
+        const Pose6 end = poseOf(robot_);
+        status(label + ": strafe complete measured " +
+               std::to_string(std::hypot(end.x - start.x, end.y - start.y)) + "m");
+        return end.ok;
+      }
+      if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
+        stopBase();
+        status(label + ": strafe stopped by " + reason);
+        return false;
+      }
+      geometry_msgs::Twist cmd;
+      const double c = std::cos(base.yaw), sn = std::sin(base.yaw);
+      const double vx_body = c * ex + sn * ey;
+      const double vy_body = -sn * ex + c * ey;
+      // 麦轮全向：vx/vy 同时限幅，不再把横移压到 0.015。
+      cmd.linear.x = clampv(1.4 * vx_body, -0.10, 0.10);
+      cmd.linear.y = clampv(1.4 * vy_body, -0.10, 0.10);
+      cmd.angular.z = clampv(-1.6 * wrapAngle(base.yaw - start.yaw), -0.25, 0.25);
+      cmd_pub_.publish(cmd);
+      rate.sleep();
+    }
+    stopBase();
+    status(label + ": strafe deadline or invalid pose");
     return false;
   }
 
