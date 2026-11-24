@@ -88,7 +88,7 @@ def on_string(m, kind):
             elif s == 'grasp state: GRASPING':
                 grasp = rec
                 stage = 'survey'
-            elif s.startswith('warehouse OCR: ') and '电子产品' in s and ' confidence ' in s:
+            elif s.startswith('warehouse OCR: ') and __OCR_WORD__ and ' confidence ' in s:
                 ocr = rec
             elif s.startswith(('warehouse park spot: move_base goal',
                                'warehouse parking approach station: move_base goal')):

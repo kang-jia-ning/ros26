@@ -4,6 +4,13 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 categories=${CATEGORIES:-"Food Daily_Necessities Electronics"}
 cd /home/ucar/gazebo_ws
 t=/home/ucar/gazebo_evidence/electronics-tools
+# rg ships outside the default PATH on this host; fall back to the bundled copy.
+if ! command -v rg >/dev/null 2>&1; then
+ for cand in /usr/local/lib/codex/codex-path/rg /usr/bin/rg; do
+  if [[ -x "$cand" ]]; then PATH="$(dirname "$cand"):$PATH"; export PATH; break; fi
+ done
+fi
+command -v rg >/dev/null 2>&1 || { echo "rg not found" >&2; exit 127; }
 label=${1:?layout label required}
 ros_port=${2:?ROS port required}
 layout=${3:-random}
@@ -64,11 +71,18 @@ for cat in $categories; do
  Daily_Necessities) word=日用品; model=cube_1; dx='p.x - 1.0, p.y + 1.5'; wav=$(find /home/ucar/gazebo_evidence/ppocr-daily.E4MyjP -maxdepth 1 -name '*.wav' -print -quit);;
  Electronics) word=电子产品; model=cube_2; dx='p.x - 2.55, p.y + 2.22'; wav="$t/electronics.wav";;
  esac
+ # 与 src/sim_collab/scripts/warehouse_ocr.py 的 CATEGORY_WORDS 保持一致。
+ # 节点会把标牌文字归一化后认成同义词中的任意一个（例：Electronics 读成“电子”）。
  ocr_word=$word
- if [[ "$cat" == Daily_Necessities ]]; then ocr_word=日用; fi
+ case "$cat" in
+  Food) ocr_re="'食品', '食物'";;
+  Daily_Necessities) ocr_re="'日用品', '日用', '生活用品'";;
+  Electronics) ocr_re="'电子', '电器'";;
+ esac
+ ocr_expr="any(w in s for w in ($ocr_re))"
  cp "$wav" "$r/$cat/command.wav"
  ln -s ../contacts.log "$r/$cat/contacts.log"
- sed -e "s/Electronics/$cat/g" -e "s/电子产品/$word/g" -e "s/and '$word' in s/and '$ocr_word' in s/" -e "s/cube_2/$model/g" -e "s/p.x - 2.55, p.y + 2.22/$dx/" "$script_dir/audit.py" >"$r/$cat/audit.py"
+ sed -e "s/Electronics/$cat/g" -e "s/电子产品/$word/g" -e "s|__OCR_WORD__|$ocr_expr|" -e "s/cube_2/$model/g" -e "s/p.x - 2.55, p.y + 2.22/$dx/" "$script_dir/audit.py" >"$r/$cat/audit.py"
  sed -e 's/electronics.wav/command.wav/' -e 's/lock = probe_dir/lock = Path(__file__).parent/' -e "s/Electronics/$cat/g" "$t/replay_once.py" >"$r/$cat/replay.py"
 done
 "$t/start-private-audio.sh" "$r"
