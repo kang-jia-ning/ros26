@@ -4,6 +4,8 @@
 
 仍按固定 B → 固定 A → 正式验收 → 独立恢复诊断串行运行；任一固定回放未过不启动正式验收。 [v63 串行日志](/home/ucar/gazebo_evidence/round33-20261118/v63-gated-series.log)
 
+固定 B 运行中：Food 于 183.304 仿真秒取消外侧点，225.676 秒原生 `OK|Food|食品区`。整单 132.572 仿真秒 / 471.753 墙钟秒，按底盘 OCR 中心复算落点 0.00491 m，全程墙锥接触 0。整场退出前不计严格通过；电子产品的泊库分支仍待验证。 [固定 B 原始目录](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v63-layoutB.AhjIXk) · [Food 结果](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v63-layoutB.AhjIXk/Food/result.json)
+
 # 2026-11-24 v62：检查外侧 OCR 观察点的转身区
 
 功能候选 `v62`（`72801ba`）仅对外侧固定点 `(1.15,-2.65)` 增加 0.31 m 转身区否决检查。下发前、途中每 0.5 仿真秒及到位时复查；新鲜局部代价图的可见范围内确认致命占用即取消该站位，不再遍历同点朝向，也不进入入口停滞倒车。未知格、图外和陈旧观测本身既不证明占用，也不证明净空。保留逐朝向矩形门控及 v61 的停车/驶离检查，不改碰撞余量。 [源码](/home/ucar/gazebo_ws/src/sim_collab/src/sim_collab_node.cpp) · [构建通过](/home/ucar/gazebo_evidence/round33-20261118/v62-build.log)
