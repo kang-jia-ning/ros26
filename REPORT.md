@@ -640,3 +640,46 @@ random2 三轮回放按既有约定只播 Food，故后两单记为未执行，�
    但严格意义上仍缺一个"生成器新抽"的布局。
 2. 实体小车未测试。
 3. 入口恢复的耗尽分支、动态自碰撞、GUI 深度面板显示未验证。
+
+## 2026-11-24 v63 全新随机 r3（北侧走廊布局）与横移兜底
+
+`closed-final-new-v63-r3` 是新抽的随机布局，Food 落在北侧走廊
+`(-1.505, 0.156)`。该局 Food 真实失败：`FAIL|Food|warehouse_ocr`，后两单按失败即停未执行。
+
+现场：车在 `(-0.608, -2.232)` yaw `-0.068`，目标 OCR 观察位 `(1.02, -1.91)`，距离 1.66 m。
+
+```
+181.498  warehouse initial upstream 2: goal (-0.62, -2.4)
+189.906  warehouse initial upstream 2: ABORTED
+189.909  warehouse OCR viewpoint: goal (1.02, -1.91)
+208.311  warehouse OCR viewpoint: STALLED 15s position diameter <0.05m
+208.360  retry 1/2 candidate inner-upstream
+208.863  original reverse heading blocked by occupied cell (-0.3375, -2.1875)
+208.864  no full safe turn and reverse corridor -> safety stop
+```
+
+trace 显示 189.9 到 208.3 之间 `odom` 完全不变、`cmd_vel` 恒为 0，即 move_base 发出目标后
+18 秒没有任何运动指令。卡住处最近的障碍是 `cone_10 (-0.241, -2.190)`，距离 0.369 m；
+反向走廊上的占用格 `(-0.3375, -2.1875)` 距该锥桶仅 0.16 m。原兜底只尝试「转头 + 后退」，
+后退量被限幅为 `vx<=0`、横移限幅 ±0.015 m/s，因此在这类布局上必然放弃。
+
+修复（`da9ff13`）：新增 `strafeWarehouseEntrance`，在倒车之前先尝试**保持车头朝向的纯横移**。
+底盘是麦轮、`PoseDrive` 已执行 `linear.y`、自定义局部规划器也在输出 `cmd_vel.linear.y`，
+横移不需要转动净空，是窄通道里最省空间的动作。横移按 0.40/0.30/0.22/0.16/0.10 m 递减，
+左右两侧都试，每步做完整车体与 TCP 扫掠检查；失败再回退到原有的「转头 + 倒车」路径，
+未放宽任何碰撞余量。
+
+同布局回放（`closed-r3-strafe.cuvK7o`，同 `initial-layout.json`）三单全通过：
+
+| 品类 | done | 落点误差 |
+|---|---|---:|
+| Food | `OK|Food|食品区` | 25.5 mm |
+| Daily_Necessities | `OK|Daily_Necessities|日用品区` | 31.0 mm |
+| Electronics | `OK|Electronics|电子产品区` | 16.0 mm |
+
+整场 exit 0，接触条目 0，接触覆盖 516.9 仿真秒。
+
+**必须如实记录**：这一轮三个任务都没有触发 `STALLED`，横移兜底一次也没有被调用。
+同段 trace 显示这次 `cmd_vel` 连续有输出（0.08→0.06→0.36→0.18→0.40→0.52），车从
+x=-0.63 正常走到 x=1.00。也就是说，本局通过的主因是那个 18 秒零速停顿没有复现，
+横移改进的价值只在它复现时提供第二条退路，**其有效性尚未在实际触发中得到验证**。
