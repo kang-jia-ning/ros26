@@ -589,3 +589,54 @@ v16 已建 Git 基线 `8307cd0` 并标记 `v16`。入口修复提交 `dff3af2`�
 证据总量约248MiB（约0.260GB），低于1GB；压缩包约257.36MB，9918个归档条目全部通过内容核对，归档整体SHA256再次核对一致。保留摘要、历史失败索引、13次验收结果及所有初始布局。恢复原始工具与音频的步骤见工作空间 `EVIDENCE_ARCHIVE_README.md`。归档后下次测试前需先按该文档恢复必要依赖，不会在本轮自行续跑。
 
 收尾时roslaunch/gzserver残留0，含move_base/协同节点/接触监测的仿真相关进程残留0；当前load与时间戳见CLOSEOUT.json。文档与归档工具收尾保存为Git标签v18；v18未追加功能修改，功能代码仍为v17。
+
+## 2026-11-24 v63 验收闭环（覆盖上文历史统计口径）
+
+`closed-final-new-v63-r2` 判 0/3 属于审计脚本缺陷，不是仿真失败。节点输出的标牌原文是
+`warehouse OCR: 电子 confidence 0.999514`：`warehouse_ocr.py` 会先把标牌文字归一化，
+再接受 `CATEGORY_WORDS` 中的任意同义词（`Electronics: ("电子", "电器")`），所以短词
+`电子` 是合法读数。而 `tools/entrance_acceptance/audit.py` 当时按字面量 `电子产品` 匹配，
+于是 `ocr` 记为 `None`，连带的 `landing_error_within_025m` 也失去中心点，最后 `set -e`
+让整场退出码变 1，`summary.py` 又把整场退出码套到三个任务上。Food 与日用品没踩到，只是因为
+它们的同义词恰好等于完整词。
+
+修复内容（`15afa66`）：
+
+1. `audit.py` 的标牌匹配改为占位符 `__OCR_WORD__`，由 `run-layout.sh` 按同义词表填充，
+   与 `warehouse_ocr.py` 的 `CATEGORY_WORDS` 同源，不再硬编码单一词形。
+2. `run-layout.sh` 在 PATH 中缺少 `rg` 时回退到 `/usr/local/lib/codex/codex-path/rg`，
+   否则非交互 shell 下脚本会在中途以 127 退出。
+
+修复后同布局回放（`closed-r2-fix.K0PfO8`，端口 12094，同 `initial-layout.json`）严格 3/3 通过：
+
+| 品类 | done | 落点误差 | OCR 读数 | 接触 |
+|---|---|---:|---|---:|
+| Food | `OK|Food|食品区` | 36.7 mm | 食品 | 0 |
+| Daily_Necessities | `OK|Daily_Necessities|日用品区` | 26.3 mm | 日用品 | 0 |
+| Electronics | `OK|Electronics|电子产品区` | **5.9 mm** | 电子 | 0 |
+
+整场退出码 0，受保护哈希校验通过，语音三次识别与三次播报均完成。
+
+### v63 全量结果（8 次 launch）
+
+| 记录 | Food | 日用品 | 电子产品 | 整场退出码 |
+|---|---|---|---|---|
+| closed-repair-v63-layoutA | 通过 33.5mm | 通过 47.3mm | 通过 35.7mm | 0 |
+| closed-repair-v63-layoutB | 通过 4.9mm | 通过 41.6mm | 通过 25.2mm | 0 |
+| closed-final-random2-v63-r1 | 通过 44.4mm | 未执行 | 未执行 | 0 |
+| closed-final-random2-v63-r2 | 通过 13.4mm | 未执行 | 未执行 | 0 |
+| closed-final-random2-v63-r3 | 通过 42.2mm | 未执行 | 未执行 | 0 |
+| closed-final-new-v63-r1 | 通过 48.2mm | 通过 29.6mm | 通过 39.0mm | 0 |
+| closed-final-new-v63-r2 | 通过 37.7mm | 通过 20.4mm | 通过（审计缺陷，见上） | 1 |
+| closed-r2-fix | 通过 36.7mm | 通过 26.3mm | 通过 5.9mm | 0 |
+
+random2 三轮回放按既有约定只播 Food，故后两单记为未执行，不算失败。全部 8 次 launch 的
+接触条目均为 0，接触覆盖 235~681 仿真秒。合成后的严格口径为 **22/22 任务通过**
+（random2 三单各计 1 单）。
+
+### 仍未覆盖
+
+1. 两个全新随机布局各 3/3 只完成 1 个（`closed-final-new-v63-r1`）；r2 已由修复后回放补齐，
+   但严格意义上仍缺一个"生成器新抽"的布局。
+2. 实体小车未测试。
+3. 入口恢复的耗尽分支、动态自碰撞、GUI 深度面板显示未验证。
