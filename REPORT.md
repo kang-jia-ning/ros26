@@ -4,9 +4,21 @@
 
 对 v61 布局 B 日用品原始采样离线套用同一转身区判据：329.088 秒外侧区尚未完整观测，337.180 秒已有 5 个致命占用格，最近格 `(1.4125,-2.5875)` 距观察点 0.26984 m，当时底盘还在 `(0.355,-2.460)`，距观察点约 0.82 m。说明有可能在进入死角前否决；这是历史帧复算，不等同于 v62 实跑。 [复算与原始帧索引](/home/ucar/gazebo_evidence/round33-20261118/v62-outer-guard-v61-layoutB-counterfactual.json)
 
-首次驱动宿主退出时，固定布局尚未应用、原 WAV 未播放；不计验收分母，已用原清理脚本验证无残留并保留记录。用独立会话重启，固定布局 B 已应用、车辆保留自然出生点，Food 原 WAV 已播放一次。门控顺序 **固定 B → 固定 A → 正式 random2 三局 → 两个全新布局各三单 → 独立入口恢复/耗尽诊断**。固定 B、A 各须严格 3/3 才开正式组；首个严格失败即停止正式序列，诊断不计正式分母。以下运行截至记录时尚未验收完成。 [未计分启动](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB.13jw85/not-scored.txt) · [固定 B 原始目录](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1) · [串行门控日志](/home/ucar/gazebo_evidence/round33-20261118/v62-gated-series-relaunch.log)
+首次驱动宿主退出时，固定布局尚未应用、原 WAV 未播放；不计验收分母，已用原清理脚本验证无残留并保留记录。用独立会话重启，固定布局 B 已应用、车辆保留自然出生点，Food 原 WAV 已播放一次。门控顺序 **固定 B → 固定 A → 正式 random2 三局 → 两个全新布局各三单 → 独立入口恢复/耗尽诊断**。固定 B、A 各须严格 3/3 才开正式组；首个严格失败即停止正式序列，诊断不计正式分母。[未计分启动](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB.13jw85/not-scored.txt) · [固定 B 原始目录](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1) · [串行门控日志](/home/ucar/gazebo_evidence/round33-20261118/v62-gated-series-relaunch.log)
 
-固定 B 的 Food 已见原生 `OK|Food|食品区`（226.434 仿真秒），当单耗时 133.365 仿真秒 / 474.244 墙钟秒，按当单底盘 OCR 中心复算落点 0.01849 m，全程墙锥接触 0。184.316 秒在途中否决外侧点，184.319 秒改派 `(1.02,-1.91)`，192.418 秒读到食品标牌。日用品已接单；整场未退出，暂不计严格通过。 [Food 审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Food/audit.log) · [Food 结果](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Food/result.json)
+固定 B 的 Food 已见原生 `OK|Food|食品区`（226.434 仿真秒），当单耗时 133.365 仿真秒 / 474.244 墙钟秒，按当单底盘 OCR 中心复算落点 0.01849 m，全程墙锥接触 0。184.316 秒在途中否决外侧点，184.319 秒改派 `(1.02,-1.91)`，192.418 秒读到食品标牌。[Food 审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Food/audit.log) · [Food 结果](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Food/result.json)
+
+## v62 固定布局 B：严格 0/3，外侧死角已绕开，电子产品泊库失败
+
+| 品类 | 原生终态（仿真秒） | 整单仿真/墙钟秒 | 落点 m | 墙锥接触 |
+|---|---|---:|---:|---:|
+| Food | `OK`（226.434） | 133.365 / 474.244 | 0.01849 | 0 |
+| [Daily_Necessities](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Daily_Necessities/result.json) | `OK`（347.217） | 115.750 / 424.147 | 0.04428 | 0 |
+| [Electronics](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Electronics/result.json) | `FAIL\|Electronics\|nav_warehouse`（453.897） | 101.075 / 366.276 | — | 0 |
+
+三单分别于 184.316 / 292.846 / 417.340 仿真秒否决外侧点，改在 `(1.02,-1.91)` 附近正确识别；日用品于 308.974 秒、电子产品于 429.834 秒成功 OCR。整场退出码 **1**，三单接触覆盖完整，11 项保护哈希一致，清理无残留；前两单原生 OK 不算严格通过。门控停在 B，v62 布局 A、正式序列和诊断没有开始。 [严格门控日志](/home/ucar/gazebo_evidence/round33-20261118/v62-gated-series-relaunch.log)
+
+电子产品第一个泊库位 `(2.31035,-2.59674,1.04716)` 于 443.043 秒中止；v56 的成功回放也曾中止此目标。v62 第二个泊库位 `(2.55035,-2.66105,1.57076)` 于 448.429 秒车位约 `(2.530,-2.666,-1.276)`，已进入 0.022 m 终端对正范围。按该帧原跟踪器足迹复算，目标朝向净空 +0.0768 m，但逆时针最短 `+2.847 rad` 的完整扫掠最低 −0.0061 m，顺时针 `−3.436 rad` 则为 +0.0079 m。现有跟踪器只检最短方向的短段，随后车在约 `−0.965 rad` 停住，453.897 秒中止。452.493 秒帧两方向均受阻。v56 同布置在 `(2.531,-2.657,-1.928)` 抵达后，最短方向恰是顺时针，447.663 秒帧该弧最低 +0.0107 m，450.731 秒到位。两次抵达朝向不同，不能仅看目标姿态净空或归咎于 OCR。 [v62 电子产品审计](/home/ucar/gazebo_evidence/parking-resume-20261116/closed-repair-v62-layoutB-relaunch.0j1HM1/Electronics/audit.log) · [v62 扫掠复算](/home/ucar/gazebo_evidence/round33-20261118/v62-layoutB-electronics-forensics/v62-turn.json) · [v56 对照](/home/ucar/gazebo_evidence/round33-20261118/v62-layoutB-electronics-forensics/v56-turn.json)
 
 # 2026-11-24 v61 固定布局 B：严格 0/2，外侧观察点转身受阻
 
