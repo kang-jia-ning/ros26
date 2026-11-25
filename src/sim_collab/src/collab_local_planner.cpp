@@ -3,10 +3,13 @@
 #include <nav_core/base_local_planner.h>
 #include <nav_msgs/GetPlan.h>
 #include <pluginlib/class_list_macros.h>
+#include <tf2/exceptions.h>
 #include <tf2/utils.h>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <limits>
 
@@ -14,10 +17,25 @@ namespace sim_collab {
 
 class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
  public:
-  void initialize(std::string name, tf2_ros::Buffer*, costmap_2d::Costmap2DROS* costmap) override {
+  void initialize(std::string name, tf2_ros::Buffer* buffer, costmap_2d::Costmap2DROS* costmap) override {
     costmap_ = costmap;
+    tf_ = buffer;
     ros::NodeHandle nh("~/" + name);
     nh.param("max_speed", max_speed_, 0.28);
+    // Test-only fault injection, off unless requested. See testBoxBlocks().
+    std::string box;
+    nh.param("test_deadlock_box", box, std::string(""));
+    if (box.empty()) {
+      const char* from_env = std::getenv("SIM_COLLAB_TEST_DEADLOCK_BOX");
+      if (from_env) box = from_env;
+    }
+    test_box_armed_ = sscanf(box.c_str(), "%lf,%lf,%lf,%lf", &test_box_[0], &test_box_[1],
+                             &test_box_[2], &test_box_[3]) == 4 &&
+                      test_box_[0] < test_box_[2] && test_box_[1] < test_box_[3];
+    if (test_box_armed_) {
+      ROS_WARN("CollabLocalPlanner: TEST deadlock box armed x[%.3f, %.3f] y[%.3f, %.3f]",
+               test_box_[0], test_box_[2], test_box_[1], test_box_[3]);
+    }
     recovery_check_ = nh.advertiseService("check_recovery",
         &CollabLocalPlanner::checkRecovery, this);
     forward_plan_ = nh.advertiseService("plan_forward_escape",
@@ -43,6 +61,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     geometry_msgs::PoseStamped robot;
     if (plan_.empty() || !costmap_->isCurrent() || !costmap_->getRobotPose(robot) ||
         plan_.front().header.frame_id != robot.header.frame_id) return false;
+    if (testBoxBlocks(robot)) return false;
 
     const auto& p = robot.pose.position;
     const auto& goal = plan_.back().pose;
@@ -868,6 +887,51 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     return true;
   }
 
+  // Test-only fault injection. While armed, every control cycle with the robot
+  // inside the box fails like a base wedged into inflated cells, so the node's
+  // checked strafe recovery can be driven on a recorded layout. The box
+  // disarms for the rest of the run once the robot leaves it after a 12 s stay,
+  // or after 24 s inside in total, so the recovery itself is not blocked.
+  bool testBoxBlocks(const geometry_msgs::PoseStamped& robot) {
+    if (!test_box_armed_) return false;
+    geometry_msgs::PoseStamped pose = robot;
+    if (tf_ && robot.header.frame_id != "map") {
+      try {
+        tf_->transform(robot, pose, "map", ros::Duration(0.2));
+      } catch (const tf2::TransformException&) {
+        return false;
+      }
+    }
+    const double x = pose.pose.position.x, y = pose.pose.position.y;
+    const bool inside = x >= test_box_[0] && x <= test_box_[2] && y >= test_box_[1] && y <= test_box_[3];
+    const ros::Time now = ros::Time::now();
+    if (inside) {
+      if (!test_box_inside_) {
+        test_box_inside_ = true;
+        test_box_enter_ = now;
+      }
+      const double spent = test_box_seconds_ + (now - test_box_enter_).toSec();
+      if (spent >= 24.0) {
+        test_box_armed_ = false;
+        ROS_WARN("CollabLocalPlanner: TEST deadlock box disarmed after %.1f s inside", spent);
+        return false;
+      }
+      ROS_WARN_THROTTLE(4.0, "CollabLocalPlanner: TEST deadlock box active at (%.3f, %.3f), %.1f s inside",
+                        x, y, spent);
+      return true;
+    }
+    if (test_box_inside_) {
+      test_box_inside_ = false;
+      const double visit = (now - test_box_enter_).toSec();
+      test_box_seconds_ += visit;
+      if (visit >= 12.0) {
+        test_box_armed_ = false;
+        ROS_WARN("CollabLocalPlanner: TEST deadlock box disarmed on leaving after %.1f s", visit);
+      }
+    }
+    return false;
+  }
+
   ros::ServiceServer forward_plan_, forward_check_, parking_approach_, parking_detour_;
   ros::ServiceServer recovery_check_;
   costmap_2d::Costmap2DROS* costmap_ = nullptr;
@@ -881,6 +945,12 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
   int terminal_turn_sign_ = 0;
   double terminal_goal_x_ = 0, terminal_goal_y_ = 0, terminal_goal_yaw_ = 0;
   bool reached_ = false;
+  tf2_ros::Buffer* tf_ = nullptr;
+  bool test_box_armed_ = false;
+  double test_box_[4] = {0.0, 0.0, 0.0, 0.0};
+  bool test_box_inside_ = false;
+  ros::Time test_box_enter_;
+  double test_box_seconds_ = 0.0;
 };
 
 }  // namespace sim_collab
