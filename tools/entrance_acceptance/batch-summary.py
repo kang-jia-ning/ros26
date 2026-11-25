@@ -110,11 +110,17 @@ def main():
                 xy = layout_xy(run) or {}
                 cube = min((k for k in xy if k.startswith('cube')), key=lambda k: math.hypot(xy[k][0] - x, xy[k][1] - y), default='?')
                 cube = '%s(%.2f,%.2f)' % (cube, x, y)
+        sim_s = res.get('task_sim_s') or float('nan')
+        wall_s = res.get('task_wall_s') or float('nan')
+        ratio = sim_s / wall_s if wall_s and wall_s == wall_s and wall_s > 0 else float('nan')
+        degraded = 'DEGRADED' if ratio == ratio and ratio < 0.20 else ('ok' if ratio == ratio else '?')
         rows.append([
             label, 'PASS' if ok else 'FAIL', done,
             '%.1f' % ((samples[-1]['distance'] * 1000) if samples else float('nan')),
-            '%.0f' % (res.get('task_sim_s') or float('nan')),
-            '%.0f' % (res.get('task_wall_s') or float('nan')),
+            '%.0f' % sim_s,
+            '%.0f' % wall_s,
+            '%.2f' % ratio if ratio == ratio else '-',
+            degraded,
             str(text.count('STALLED')), str(text.count('strafing ')),
             str(text.count('no safe forward or lateral route')),
             str(text.count('Aborting because a valid control')),
@@ -122,8 +128,8 @@ def main():
             '%.3f' % gap[0] if gap else '-',
             cube,
         ])
-    head = ['label', 'result', 'done', 'drop_mm', 'sim_s', 'wall_s', 'stalled', 'strafe',
-            'no-route', 'abort', 'contacts', 'cone_m', 'cube']
+    head = ['label', 'result', 'done', 'drop_mm', 'sim_s', 'wall_s', 'sim/wall', 'env',
+            'stalled', 'strafe', 'no-route', 'abort', 'contacts', 'cone_m', 'cube']
     widths = [max(len(str(r[i])) for r in [head] + rows) for i in range(len(head))]
     line = lambda r: '  '.join(str(v).ljust(w) for v, w in zip(r, widths))
     print(line(head))
