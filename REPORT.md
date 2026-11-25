@@ -754,3 +754,36 @@ r3 那次的关键对比：原版在 `(-0.61, -2.23)` 从 194 s 冻结到 208 s 
 2. 落点误差从原布局 B 的 4.9 mm 变为 34.8 mm，仍在 0.25 m 标准内，但分布是否有系统性
    偏移需要用完整三品类确认。
 3. 实体小车仍未测试。
+
+## 2026-11-25 v65 完整三品类连续任务验证
+
+任务口径：正式任务一轮只跑一个品类，Food / Daily_Necessities / Electronics 是供选择的任务池。
+本节的三品类连跑是能力上限验证，不是正式口径。项目当前只做 Gazebo 仿真，实车暂不在范围内。
+
+布局 `closed-final-new-v63-r3`（锥桶封路的原失败布局），run `v65-r3-full2.Pel2Fs`，端口 12092，
+HEAD `42991c9`，同一次 Gazebo 会话内依次跑完三个品类。
+
+| 品类 | 结果 | 落点 | 墙钟 (s) | 仿真 (s) | STALLED |
+|---|---|---:|---:|---:|---:|
+| Food | `OK\|Food\|食品区` | 30.4 mm | 552.8 | 163.9 | 0 |
+| Daily_Necessities | `OK\|Daily_Necessities\|日用品区` | 13.2 mm | 370.9 | 123.1 | 0 |
+| Electronics | `OK\|Electronics\|电子产品区` | 16.8 mm | 338.8 | 126.9 | 0 |
+
+三单累计墙钟 1262.5 s、仿真 413.9 s；`run-exit-code.txt` = 0。`contacts.log` 共 872 行：871 行是
+`coverage` 采样，1 行是 `native subscriber connected`，没有任何 `contact` 行（`audit.py` 的
+`robot_wall_or_cone_contacts` 为空，`run-layout.sh` 第 145 行的断言通过）。
+
+### 结论
+
+1. 三品类连续跑完全部通过，最大落点误差 30.4 mm，标准 0.25 m。
+2. 落点分布没有系统性劣化：v65 现有记录为 32.5 / 34.8 / 30.4 / 13.2 / 16.8 mm，与 v64-strafe 的
+   25.5 / 31.0 / 16.0 mm 同一量级；v63 布局 B 的 4.9 mm 是单布局单次的低值，不能当作整体基线。
+3. 上文「仍未验证」的第 1、2 条由本节关闭；第 3 条（实体小车）按当前口径不纳入范围。
+4. 整个过程 STALLED 计数为 0，`strafeWarehouseEntrance` 兜底仍未被实际调用，继续保留为未验证项。
+
+### 附：本轮环境事故
+
+首次尝试（`v65-r3-full.9FxXxR`，端口 12090）在 `record-layout.py` 调用 Gazebo `get_link_state`
+服务时抛 `rospy.exceptions.TransportTerminated`，整个 run-layout 退出，无残留进程。检查可用内存
+6417 MB、`dmesg` 无 OOM 记录，判定为虚拟机从挂起状态恢复后 gzserver 启动抖动，不是代码问题。
+未改动任何代码，换端口 12092 重跑即通过。
