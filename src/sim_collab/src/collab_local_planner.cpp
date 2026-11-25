@@ -342,8 +342,11 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         // already sits inside the reserved band, allow a short step that only
         // increases clearance instead of holding the chassis still until
         // move_base gives up.
-        const double here = clearance(p.x, p.y, yaw);
-        if (here >= -0.075) {
+        // clearance() returns -1.0 (a marker, not a distance) whenever the
+        // chassis centre is inside the inscribed inflation, which is the usual
+        // reason a route disappears. Measure the real intrusion instead.
+        const double here = collision.escapeClearance(p.x, p.y, yaw);
+        if (here >= -0.30 && !collision.centreLethal(p.x, p.y)) {
           double best_gain = 1e-4;
           double best_x = 0.0, best_y = 0.0;
           for (double reach : {0.065, 0.045, 0.030}) {
@@ -355,13 +358,15 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
               const int shifts = std::max(1, static_cast<int>(std::ceil(reach / cell_pad)));
               for (int i = 1; i <= shifts && ok; ++i) {
                 const double sx = p.x + tx * i / shifts, sy = p.y + ty * i / shifts;
-                // Never step further inside and never cross a wall.
-                ok = collision.escapeClearance(sx, sy, yaw) >= 0 &&
-                     clearance(sx, sy, yaw) >=
-                         clearance(p.x + tx * (i-1) / shifts, p.y + ty * (i-1) / shifts, yaw) - 1e-6;
+                // Never step further inside, never sit on a real obstacle and
+                // never move closer than the previous sample.
+                const double next = collision.escapeClearance(sx, sy, yaw);
+                const double prev = collision.escapeClearance(
+                    p.x + tx * (i-1) / shifts, p.y + ty * (i-1) / shifts, yaw);
+                ok = !collision.centreLethal(sx, sy) && next >= 0 && next >= prev - 1e-6;
               }
               if (!ok) continue;
-              const double gain = clearance(p.x + tx, p.y + ty, yaw) - here;
+              const double gain = collision.escapeClearance(p.x + tx, p.y + ty, yaw) - here;
               if (gain > best_gain) {
                 best_gain = gain;
                 best_x = tx;
@@ -485,11 +490,19 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     // reserve. Used only to recognise that a pose is already inside the
     // strict band (so an escape move may be issued) and never to approve a
     // normal route.
+    // True when the chassis centre sits on a real obstacle cell. Inflation is
+    // not a real obstacle: leaving it is the whole point of the escape move.
+    bool centreLethal(double x, double y) const {
+      if (!valid_) return true;
+      unsigned int mx, my;
+      return !grid_->worldToMap(x, y, mx, my) ||
+             grid_->getCost(mx, my) >= costmap_2d::LETHAL_OBSTACLE;
+    }
+
     double escapeClearance(double x, double y, double angle) const {
       if (!valid_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(angle)) return -1.0;
       unsigned int mx, my;
-      if (!grid_->worldToMap(x, y, mx, my) ||
-          grid_->getCost(mx, my) >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE) return -1.0;
+      if (!grid_->worldToMap(x, y, mx, my)) return -1.0;
       const double c = std::cos(angle), s = std::sin(angle);
       double nearest = 0.15;
       for (const auto& point : obstacles_) {
