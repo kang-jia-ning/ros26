@@ -91,7 +91,9 @@ source "$r/audio.env"
 export DISPLAY=:0 XAUTHORITY=/run/user/1000/gdm/Xauthority ROS_MASTER_URI=http://127.0.0.1:${ros_port} GAZEBO_MASTER_URI=http://127.0.0.1:$((ros_port+1)) ROS_LOG_DIR="$r/ros" PYTHONDONTWRITEBYTECODE=1
 source /opt/ros/noetic/setup.bash
 source devel/setup.bash
-setsid roslaunch sim_collab voice_debug.launch gui:=false rviz:=false asr_backend:=vosk mic_device:=pulse:voice_input.monitor </dev/null >"$r/launch.log" 2>&1 &
+# Keep gzserver and its ROS helpers on cores 0-7 and leave 8-11 for the
+# audit observers, so a busy audit stream cannot slow the clock down.
+setsid taskset -c 0-7 roslaunch sim_collab voice_debug.launch gui:=false rviz:=false asr_backend:=vosk mic_device:=pulse:voice_input.monitor </dev/null >"$r/launch.log" 2>&1 &
 echo "$!" >"$r/launch.pid"
 for i in {1..60}; do
  if rg -q '锥桶: 10/10' "$r/launch.log" && rg -q 'Pickup vision ready: backend=ocr' "$r"/ros/latest/rosout.log 2>/dev/null; then break; fi
@@ -108,7 +110,12 @@ fi
 python3 /home/ucar/gazebo_evidence/parking-resume-20261116/record-layout.py "$r"
 setsid python3 -u /home/ucar/gazebo_evidence/parking-resume-20261116/parking-capture.py --dir "$r/parking-capture" --seconds 3600 </dev/null >"$r/parking-capture.log" 2>&1 &
 echo "$!" >"$r/parking-capture.pid"
-setsid "$t/contacts" </dev/null >"$r/contacts.log" 2>&1 &
+# The Gazebo transport client spins 17 threads at ~33% each, i.e. ~380% CPU
+# for a stream that only needs counting. On this 12-core host that competes
+# with gzserver (another ~260%) and drags the simulation to 0.13x real time,
+# which invalidates every wall-clock budget in the node. Bound the whole
+# observer to one core; its output and the audit evidence are unchanged.
+taskset -c 8 setsid "$t/contacts" </dev/null >"$r/contacts.log" 2>&1 &
 echo "$!" >"$r/contacts.pid"
 setsid python3 -u "$r/capture.py" "$r" </dev/null >"$r/capture.log" 2>&1 &
 echo "$!" >"$r/capture.pid"
