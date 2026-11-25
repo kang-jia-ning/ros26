@@ -6,6 +6,7 @@ Each label is resolved through <evidence>/<label>.path, written by run-layout.sh
 """
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -20,13 +21,20 @@ def load(path):
         return None
 
 
-def found_category(trace_path):
-    # pickup_vision announces which cube matched the requested label
-    if not Path(trace_path).exists():
-        return None
-    for line in Path(trace_path).read_text(errors='replace').splitlines():
-        if 'confirmed' in line and 'at (' in line:
-            return line
+def found_category(run, category):
+    # pickup_vision announces which cube matched the requested label through a
+    # sim_collab status line, so it is in audit.log (or result.json), not in
+    # trace.jsonl, which only holds odom samples.
+    for path in (run / category / 'audit.log', run / category / 'result.json'):
+        if not path.exists():
+            continue
+        text = path.read_text(errors='replace')
+        for line in text.splitlines():
+            if 'confirmed' in line and 'at (' in line:
+                return line
+        hit = re.search(r'pickup vision:\\s+confirmed[^)]*at \(([-0-9.]+), ([^,]+)', text)
+        if hit:
+            return hit.group(0)
     return None
 
 
@@ -93,10 +101,9 @@ def main():
         # 品类与模型文件的对应是固定的（cube_0=Food, cube_1=Daily_Necessities,
         # cube_2=Electronics）；生成器打乱的是模型落在哪个区域。这里记录本单实际
         # 识别成功时车所在的 cube 编号，用来核对识别的是不是目标品类。
-        hit = found_category(run / category / 'trace.jsonl')
+        hit = found_category(run, category)
         cube = '?'
         if hit:
-            import re
             m = re.search(r'at \(([-0-9.]+), ([-0-9.]+)', hit)
             if m:
                 x, y = float(m.group(1)), float(m.group(2))
