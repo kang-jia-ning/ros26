@@ -338,6 +338,45 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         }
       }
       if (!std::isfinite(best_score)) {
+        // Every strictly-clear 0.065 m step was refused. If the current pose
+        // already sits inside the reserved band, allow a short step that only
+        // increases clearance instead of holding the chassis still until
+        // move_base gives up.
+        const double here = clearance(p.x, p.y, yaw);
+        if (here >= -0.075) {
+          double best_gain = 1e-4;
+          double best_x = 0.0, best_y = 0.0;
+          for (double reach : {0.065, 0.045, 0.030}) {
+            for (int step = -6; step <= 6; ++step) {
+              const double direction = step * M_PI / 12.0;
+              const double tx = reach * std::cos(yaw + direction);
+              const double ty = reach * std::sin(yaw + direction);
+              bool ok = true;
+              const int shifts = std::max(1, static_cast<int>(std::ceil(reach / cell_pad)));
+              for (int i = 1; i <= shifts && ok; ++i) {
+                const double sx = p.x + tx * i / shifts, sy = p.y + ty * i / shifts;
+                // Never step further inside and never cross a wall.
+                ok = collision.escapeClearance(sx, sy, yaw) >= 0 &&
+                     clearance(sx, sy, yaw) >=
+                         clearance(p.x + tx * (i-1) / shifts, p.y + ty * (i-1) / shifts, yaw) - 1e-6;
+              }
+              if (!ok) continue;
+              const double gain = clearance(p.x + tx, p.y + ty, yaw) - here;
+              if (gain > best_gain) {
+                best_gain = gain;
+                best_x = tx;
+                best_y = ty;
+              }
+            }
+          }
+          if (best_gain > 1e-4) {
+            ROS_WARN_THROTTLE(2.0, "CollabLocalPlanner: escape step %.3f m at (%.3f, %.3f), yaw %.3f, clearance %.3f -> %.3f",
+                              std::hypot(best_x, best_y), p.x, p.y, yaw, here, here + best_gain);
+            cmd.linear.x = std::max(0.0, 0.06 * best_x / std::max(1e-6, std::hypot(best_x, best_y)));
+            cmd.linear.y = 0.06 * best_y / std::max(1e-6, std::hypot(best_x, best_y));
+            return true;
+          }
+        }
         ROS_WARN_THROTTLE(2.0, "CollabLocalPlanner: no safe forward or lateral route at (%.3f, %.3f), yaw %.3f",
                           p.x, p.y, yaw);
         return false;
@@ -441,6 +480,30 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
 
     bool valid() const { return valid_; }
     double cellPad() const { return cell_pad_; }
+
+    // Same geometry as clearance(), without the per-obstacle cone-base
+    // reserve. Used only to recognise that a pose is already inside the
+    // strict band (so an escape move may be issued) and never to approve a
+    // normal route.
+    double escapeClearance(double x, double y, double angle) const {
+      if (!valid_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(angle)) return -1.0;
+      unsigned int mx, my;
+      if (!grid_->worldToMap(x, y, mx, my) ||
+          grid_->getCost(mx, my) >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE) return -1.0;
+      const double c = std::cos(angle), s = std::sin(angle);
+      double nearest = 0.15;
+      for (const auto& point : obstacles_) {
+        const double ox = point.x - x, oy = point.y - y;
+        if (std::abs(ox) > radius_ + nearest + cell_pad_ ||
+            std::abs(oy) > radius_ + nearest + cell_pad_) continue;
+        const double bx = c * ox + s * oy, by = -s * ox + c * oy;
+        const double edge = std::max(std::max(bx - front_, rear_ - bx),
+                                     std::abs(by) - half_width_);
+        nearest = std::min(nearest, edge - cell_pad_);
+        if (nearest < 0) break;
+      }
+      return nearest;
+    }
 
     double clearance(double x, double y, double angle) const {
       if (!valid_ || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(angle)) return -1.0;

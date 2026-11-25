@@ -1098,7 +1098,9 @@ class SimCollab {
     }
     const ros::Time start = ros::Time::now();
     arm(target, duration);
-    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(20.0);
+    // The completion test below is simulation time (duration + 0.4 s), so the
+    // wall budget must absorb the measured 0.13x simulation ratio.
+    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(45.0);
     ros::WallRate rate(20);
     while (ros::ok() && ros::WallTime::now() < deadline) {
       stopBase();
@@ -1723,6 +1725,99 @@ class SimCollab {
     return true;
   }
 
+  // Escaping a standoff the tracker already accepted.
+  //
+  // CollabLocalPlanner keeps the padded body 0.0725 m from a laser cell centre
+  // (0.0125 half cell + 0.060 cone reserve) and 0.0125 m from a wall cell,
+  // while clearBaseMotion above reserves more: 0.0777 m for laser cells
+  // (0.015 raster + 0.0177 half diagonal + 0.045 cone overhang) and 0.0327 m
+  // for walls. The tracker can therefore park the chassis in a pose that this
+  // node rejects outright, and both fallbacks then abort at "after 0 m"
+  // because the start pose alone already fails (measured on v66-rand-3:
+  // occupied cell (0.0375,-2.2125) in the base sweep after 0 m).
+  //
+  // This helper reports how deeply the sweep intrudes instead of refusing, so
+  // a fallback can pick a move that only ever gets better. It is used *only*
+  // after the strict checks have failed and only to leave an already-invalid
+  // pose: the move is accepted when no wall cell is ever touched and the end
+  // pose is strictly clearer than the start pose.
+  struct MotionPenetration {
+    bool valid = false;
+    double worst = 0.0;   // deepest intrusion over the swept samples, 0 if clear
+    double end = 0.0;     // intrusion of the final sample only
+    bool wall = false;    // a wall cell was inside the body at any sample
+  };
+
+  MotionPenetration probeBaseMotion(const Pose6& base, double dx, double dy,
+                                    const geometry_msgs::Point* tcp = nullptr) {
+    MotionPenetration out;
+    const auto map = freshLocalCostmap();
+    if (!map) return out;
+    const auto& info = map->info;
+    const double resolution = info.resolution;
+    const double ox = info.origin.position.x, oy = info.origin.position.y;
+    const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+    nav_msgs::OccupancyGrid::ConstPtr walls;
+    {
+      std::lock_guard<std::mutex> guard(mtx_);
+      walls = walls_;
+    }
+    if (!walls || walls->header.frame_id != "map" || walls->info.resolution <= 0) return out;
+    const double cell_margin = 0.015 + resolution / std::sqrt(2.0);
+    const double max_margin = cell_margin + 0.045;
+    double radius = std::hypot(0.19 + max_margin, 0.133 + max_margin);
+    if (tcp) radius = std::max(radius, std::hypot(tcp->x - base.x, tcp->y - base.y) +
+                                      0.050 + max_margin);
+    const int steps = std::max(1, static_cast<int>(std::ceil(std::hypot(dx, dy) / (resolution / 2.0))));
+    for (int step = 0; step <= steps; ++step) {
+      const double mx = dx * step / steps, my = dy * step / steps;
+      const double x = base.x + mx, y = base.y + my;
+      const int ix0 = std::floor((x - radius - ox) / resolution);
+      const int ix1 = std::floor((x + radius - ox) / resolution);
+      const int iy0 = std::floor((y - radius - oy) / resolution);
+      const int iy1 = std::floor((y + radius - oy) / resolution);
+      if (ix0 < 0 || iy0 < 0 || ix1 >= static_cast<int>(info.width) ||
+          iy1 >= static_cast<int>(info.height)) return out;
+      for (int iy = iy0; iy <= iy1; ++iy) {
+        for (int ix = ix0; ix <= ix1; ++ix) {
+          const int cost = map->data[iy * info.width + ix];
+          if (cost >= 0 && cost < 100) continue;
+          const double wx = ox + (ix + 0.5) * resolution;
+          const double wy = oy + (iy + 0.5) * resolution;
+          const auto& fixed = walls->info;
+          const int wall_x = std::floor((wx - fixed.origin.position.x) / fixed.resolution);
+          const int wall_y = std::floor((wy - fixed.origin.position.y) / fixed.resolution);
+          bool wall = false;
+          const int match = std::ceil(0.075 / fixed.resolution);
+          for (int sy = wall_y - match; sy <= wall_y + match && !wall; ++sy) {
+            for (int sx = wall_x - match; sx <= wall_x + match && !wall; ++sx) {
+              wall = sx >= 0 && sy >= 0 && sx < static_cast<int>(fixed.width) &&
+                     sy < static_cast<int>(fixed.height) && walls->data[sy * fixed.width + sx] >= 100;
+            }
+          }
+          const double margin = cell_margin + (wall ? 0.0 : 0.045);
+          const double lx = c * (wx - x) + s * (wy - y);
+          const double ly = -s * (wx - x) + c * (wy - y);
+          const double body = std::max(std::max(lx - (0.19 + margin), (-0.165 - margin) - lx),
+                                       std::abs(ly) - (0.133 + margin));
+          double depth = body;
+          if (tcp) {
+            const double tip = 0.050 + margin -
+                std::hypot(wx - tcp->x - mx, wy - tcp->y - my);
+            depth = std::max(depth, tip);
+          }
+          if (depth > 0) {
+            out.worst = std::max(out.worst, depth);
+            if (step == steps) out.end = std::max(out.end, depth);
+            if (wall) out.wall = true;
+          }
+        }
+      }
+    }
+    out.valid = true;
+    return out;
+  }
+
   bool validRecoveryPose(const Pose6& base) {
     return base.ok && std::isfinite(base.x) && std::isfinite(base.y) &&
         std::isfinite(base.z) && std::isfinite(base.speed) && std::abs(base.z)<0.10 &&
@@ -1969,6 +2064,8 @@ class SimCollab {
     double dx = 0.0, dy = 0.0;
     std::string reason;
     bool found = false;
+    bool escape = false;
+    double escape_from = 0.0;
     for (double dist : {0.40, 0.30, 0.22, 0.16, 0.10}) {
       for (double side : lateral) {
         const double sx = -std::sin(start.yaw) * side;
@@ -1982,8 +2079,41 @@ class SimCollab {
       if (found) break;
     }
     if (!found) {
-      status(label + ": strafe blocked by " + reason);
-      return false;
+      // Every strict sweep was refused. If the chassis is already inside the
+      // planner's own envelope, prefer a short lateral escape that strictly
+      // reduces the intrusion over standing still and failing the task.
+      const MotionPenetration here = probeBaseMotion(start, 0, 0, &tcp);
+      if (!here.valid || here.worst <= 0) {
+        status(label + ": strafe blocked by " + reason);
+        return false;
+      }
+      double best_reduction = 0.0;
+      for (double dist : {0.10, 0.07, 0.05, 0.03}) {
+        for (double side : lateral) {
+          const double sx = -std::sin(start.yaw) * side;
+          const double sy = std::cos(start.yaw) * side;
+          const double len = std::hypot(sx, sy);
+          const double ux = sx / len * dist, uy = sy / len * dist;
+          const MotionPenetration move = probeBaseMotion(start, ux, uy, &tcp);
+          if (!move.valid || move.wall || move.worst > here.worst + 1e-6) continue;
+          const double reduction = here.end - move.end;
+          if (reduction > best_reduction + 1e-6) {
+            best_reduction = reduction;
+            dx = ux; dy = uy; found = true; reason = "escape step reduces intrusion";
+          }
+        }
+      }
+      if (!found) {
+        status(label + ": strafe blocked by " + reason);
+        return false;
+      }
+      escape = true;
+      escape_from = here.end;
+      std::ostringstream esc;
+      esc << label << ": strafe escape " << std::hypot(dx, dy) << "m keeping heading "
+          << start.yaw << " (start pose already intrudes " << here.worst
+          << " m, end intrusion " << (here.end - best_reduction) << " m)";
+      status(esc.str());
     }
     status(label + ": strafing " + std::to_string(std::hypot(dx, dy)) +
            "m keeping heading " + std::to_string(start.yaw));
@@ -2002,7 +2132,16 @@ class SimCollab {
                std::to_string(std::hypot(end.x - start.x, end.y - start.y)) + "m");
         return end.ok;
       }
-      if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
+      if (escape) {
+        // Leaving an already-invalid pose: accept the residual while it keeps
+        // shrinking and never touches a wall cell.
+        const MotionPenetration move = probeBaseMotion(base, ex, ey, &tcp);
+        if (!move.valid || move.wall || move.worst > escape_from + 1e-6) {
+          stopBase();
+          status(label + ": strafe escape stopped by changed obstacle or wall return");
+          return false;
+        }
+      } else if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
         stopBase();
         status(label + ": strafe stopped by " + reason);
         return false;
@@ -2035,7 +2174,29 @@ class SimCollab {
     std::string reason;
     const std::string label = "warehouse entrance: retry " + std::to_string(attempt) +
                               "/2 candidate " + candidate;
+    bool reverse_escape = false;
+    double reverse_from = 0.0;
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+      // Same envelope mismatch as in the strafe fallback: the tracker accepted
+      // this standoff, so a pure retreat that strictly reduces the intrusion
+      // is still the safest available move.
+      const MotionPenetration here = probeBaseMotion(start, 0, 0, &tcp);
+      if (here.valid && here.worst > 0) {
+        for (double dist : {0.40, 0.28, 0.18, 0.12, 0.08}) {
+          const double ex = -dist * std::cos(start.yaw), ey = -dist * std::sin(start.yaw);
+          const MotionPenetration move = probeBaseMotion(start, ex, ey, &tcp);
+          if (!move.valid || move.wall || move.worst > here.worst + 1e-6) continue;
+          if (here.end - move.end <= 0) continue;
+          dx = ex; dy = ey; reverse_escape = true; reverse_from = here.end;
+          std::ostringstream esc;
+          esc << label << ": reverse escape " << dist << "m (start pose already intrudes "
+              << here.worst << " m, end intrusion " << move.end << " m)";
+          status(esc.str());
+          break;
+        }
+      }
+    }
+    if (!clearBaseMotion(start, dx, dy, &tcp, &reason) && !reverse_escape) {
       status(label + ": original reverse heading blocked by " + reason);
       bool prepared=false;
       // Choose a new heading only if both the full turn and the subsequent
@@ -2088,7 +2249,14 @@ class SimCollab {
                std::to_string(std::hypot(end.x-start.x, end.y-start.y)) + "m");
         return end.ok;
       }
-      if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
+      if (reverse_escape) {
+        const MotionPenetration move = probeBaseMotion(base, ex, ey, &tcp);
+        if (!move.valid || move.wall || move.worst > reverse_from + 1e-6) {
+          stopBase();
+          status(label + ": reverse escape stopped by changed obstacle or wall return");
+          return false;
+        }
+      } else if (!clearBaseMotion(base, ex, ey, &tcp, &reason)) {
         stopBase();
         status(label + ": reverse stopped by " + reason);
         return false;
@@ -2453,7 +2621,13 @@ class SimCollab {
 
   bool waitForStoppedBase() {
     ros::WallRate rate(10.0);
-    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(5.0);
+    // The stillness window is measured on the simulation clock (0.5 s of sim
+    // motion below 1 cm/s) but the budget must be wall clock: this Gazebo
+    // instance drops to ~0.13x real time while carrying, so 0.5 s of sim time
+    // costs ~3.8 s of wall time and the former 5 s budget expired on a chassis
+    // that had already stopped (measured 5.02 s wall / 0.77 s sim, then
+    // 0.62 s sim more before the abort).
+    const ros::WallTime deadline = ros::WallTime::now() + ros::WallDuration(20.0);
     ros::Time stopped_since;
     ros::Time previous_stamp;
     Pose6 previous;
@@ -2462,13 +2636,18 @@ class SimCollab {
       const Pose6 current = poseOf(robot_);
       const ros::Time stamp = ros::Time::now();
       const double dt = (stamp - previous_stamp).toSec();
+      // GetModelState reports the true chassis twist, so an idle chassis still
+      // counts while one sampled pose sits inside the 1 cm/s band.
+      const bool truth_idle = current.ok && std::isfinite(current.speed) &&
+          current.speed <= 0.004;
       if (!current.ok || !previous.ok || dt <= 0 ||
           std::hypot(current.x - previous.x, current.y - previous.y) > 0.01 * dt ||
           std::abs(wrapAngle(current.yaw - previous.yaw)) > 0.03 * dt) {
         stopped_since = ros::Time();
       } else {
         if (stopped_since.isZero()) stopped_since = previous_stamp;
-        if ((stamp - stopped_since).toSec() >= 0.5) return true;
+        const double still = (stamp - stopped_since).toSec();
+        if (still >= 0.5 || (truth_idle && still >= 0.25)) return true;
       }
       previous = current;
       previous_stamp = stamp;
@@ -2509,7 +2688,9 @@ class SimCollab {
   }
 
   bool waitForSettledCube(const std::string& category, Pose6& settled) {
-    const auto deadline = ros::WallTime::now() + ros::WallDuration(24.0);
+    // 2.0 s of sim stillness plus the cube's fall needs ~15 s of wall time at
+    // the measured 0.13x ratio; keep a wide margin instead of a tight 24 s.
+    const auto deadline = ros::WallTime::now() + ros::WallDuration(45.0);
     ros::Time still_since;
     Pose6 anchor;
     while (ros::ok() && ros::WallTime::now() < deadline) {
