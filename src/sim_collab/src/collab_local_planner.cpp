@@ -397,7 +397,18 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     const bool forward_tracking = std::abs(direction) <= 0.8;
     const double speed_limit = std::abs(direction) > 1.30 ? 0.06 :
                                forward_tracking ? max_speed_ : 0.13;
-    const double clearance_speed = (0.135 + 3.0 * target.margin) * (forward_tracking ? 1.80 : 1.0);
+    // Below zero margin the chassis is already inside the inflated band that
+    // this planner normally avoids. Scaling speed linearly with a negative
+    // margin then collapses to ~0.03 m/s, which is slower than the pose noise
+    // and lets the controller oscillate until move_base aborts: measured on
+    // v68-rand-2, stuck at the east wall with margin -0.039 and vx 0.023-0.041
+    // while the passing runs kept margin ~0 and moved at 0.24 m/s. Keep a
+    // floor that is still checked by the arc test below, so an intruding pose
+    // can always drive itself out instead of creeping.
+    const double raw_clearance_speed = (0.135 + 3.0 * target.margin) *
+        (forward_tracking ? 1.80 : 1.0);
+    const double escape_floor = target.margin < 0.0 ? 0.10 : 0.0;
+    const double clearance_speed = std::max(raw_clearance_speed, escape_floor);
     // Over PoseDrive's 0.5 s hold, the unsteered command stays within
     // the checked line to the target. Steering has its own full arc check.
     const double speed = std::min({speed_limit, clearance_speed, 1.8 * target.distance()});
