@@ -811,8 +811,18 @@ class SimCollab {
         const bool at_entrance = base.ok && base.x >= -1.8 && base.x <= 0.55 &&
                                   base.y >= -2.75 && base.y <= -1.30 &&
                                   std::hypot(base.x - tx, base.y - ty) > 0.12;
+        // The aisle between two cones can trap the chassis anywhere west of
+        // the warehouse, not just in the entrance rectangle. Outside that
+        // rectangle nothing supervised the request, so a local trap burned the
+        // whole 75 s standoff budget: v72-grasp-3 sat at (1.080,-2.146)
+        // oscillating 280 s over 6.8 cm with 131 no-route warnings before
+        // nav_warehouse failed. Watch the pickup-era region as well; detection
+        // only ends the request early, it never plans or relaxes a check.
+        const bool in_arena = base.ok && base.x >= -2.3 && base.x <= 2.6 &&
+                              base.y >= -3.2 && base.y <= 0.6 &&
+                              std::hypot(base.x - tx, base.y - ty) > 0.12;
         const bool supervised = watch_pickup ? base.ok && graspState() != "GRASPING" &&
-            std::hypot(base.x-tx, base.y-ty) > 0.12 : at_entrance;
+            std::hypot(base.x-tx, base.y-ty) > 0.12 : (at_entrance || in_arena);
         if (!supervised || last_cmd.isZero() || (now - last_cmd).toSec() > 6.0 ||
             !freshLocalCostmap()) {
           window.clear();
@@ -1642,9 +1652,19 @@ class SimCollab {
     return surveyTurnSpace(x, y) == SurveyTurnSpace::Clear;
   }
 
+  // A target cube is a laser obstacle at the moment the arm reaches for it.
+  // While closing on it, cells that are nearer to the cube centre than to
+  // every other body/TCP part are its own returns and must not veto the
+  // approach; see the grasp alignment call site.
+  struct IgnoreTarget {
+    double x = 0, y = 0, radius = 0.075;
+    bool set = false;
+  };
+
   bool clearBaseMotion(const Pose6& base, double dx, double dy,
                        const geometry_msgs::Point* tcp = nullptr,
-                       std::string* why = nullptr, double buffer = 0.0) {
+                       std::string* why = nullptr, double buffer = 0.0,
+                       const IgnoreTarget* ignore = nullptr) {
     const auto map = freshLocalCostmap(why);
     if (!map) return false;
 
@@ -1709,6 +1729,11 @@ class SimCollab {
           const bool hits_base = lx >= -0.165 - margin && lx <= 0.19 + margin &&
                                  std::abs(ly) <= 0.133 + margin;
           const bool hits_tcp = tcp && std::hypot(wx - tcp->x - mx, wy - tcp->y - my) < 0.050 + margin;
+          if ((hits_base || hits_tcp) && ignore && ignore->set &&
+              std::hypot(wx - ignore->x, wy - ignore->y) <= ignore->radius) {
+            // Own return of the cube being grasped, not a separate obstacle.
+            continue;
+          }
           if (hits_base || hits_tcp) {
             if (why) {
               std::ostringstream ss;
@@ -2600,6 +2625,28 @@ class SimCollab {
         status("warehouse park spot: rejecting measured standoff before unfolding: " + reason);
         continue;
       }
+      // The arm swings the TCP toward the slot after unfolding, so check that
+      // whole arc here where a different standoff can still be chosen. Without
+      // this the sweep was only sampled straight ahead and a cone beside the
+      // arc killed the deployment after the base had already parked
+      // (v72-grasp-6: cone_18, 8 mm outside the generator's forbidden box).
+      {
+        const double slot_bearing = std::atan2(house.area_y - parked.y, house.area_x - parked.x);
+        bool arc_blocked = false;
+        for (double reach : {0.22, 0.29, 0.37}) {
+          for (int i = 0; i <= 8 && !arc_blocked; ++i) {
+            const double bearing = parked.yaw + (slot_bearing - parked.yaw) * i / 8.0;
+            geometry_msgs::Point arc_tcp;
+            arc_tcp.x = parked.x + reach * std::cos(bearing);
+            arc_tcp.y = parked.y + reach * std::sin(bearing);
+            if (!clearBaseMotion(parked, 0, 0, &arc_tcp)) arc_blocked = true;
+          }
+        }
+        if (arc_blocked) {
+          status("warehouse park spot: rejecting standoff whose arm arc is blocked");
+          continue;
+        }
+      }
       Pose6 predicted_drop = parked;
       predicted_drop.x += dx;
       predicted_drop.y += dy;
@@ -2847,7 +2894,17 @@ class SimCollab {
         const double dx = 0.5 * (c * command.linear.x - sn * command.linear.y);
         const double dy = 0.5 * (sn * command.linear.x + c * command.linear.y);
         std::string reason;
-        if (!clearBaseMotion(base, dx, dy, nullptr, &reason)) {
+        // The cube being grasped is itself a laser return in front of the
+        // chassis. Ignore only its own cells, only while the command closes
+        // the remaining distance, and only within one cube half-width of the
+        // measured centre; every other obstacle is still checked in full.
+        IgnoreTarget own_cube;
+        own_cube.x = initial_cube.x;
+        own_cube.y = initial_cube.y;
+        own_cube.radius = 0.075;
+        const bool closing_in = (dx * world.x() + dy * world.y()) > 0.0;
+        if (!clearBaseMotion(base, dx, dy, nullptr, &reason, 0.0,
+                             closing_in ? &own_cube : nullptr)) {
           stopBase();
           if (!freshLocalCostmap() && waitForLocalCostmap(2.0)) {
             // The next loop remeasures the base and TCP before emitting any velocity.
@@ -3036,14 +3093,24 @@ class SimCollab {
       // confirmed parking pose, after checking the space the load will cross.
       const Pose6 park = poseOf(robot_);
       const double pc = std::cos(park.yaw), ps = std::sin(park.yaw);
+      // Sample the arc the TCP actually travels, not only the straight line
+      // ahead of the parked heading: the arm swings toward the slot, so a cone
+      // beside that sweep was previously never examined. Cover the reach
+      // envelope across the slot bearing as well.
+      const double slot_bearing = std::atan2(house.area_y - park.y, house.area_x - park.x);
+      bool deployment_blocked = !park.ok;
       for (double reach : {0.22, 0.29, 0.37}) {
-        geometry_msgs::Point swept_tcp;
-        swept_tcp.x = park.x + reach * pc;
-        swept_tcp.y = park.y + reach * ps;
-        if (!park.ok || !clearBaseMotion(park, 0, 0, &swept_tcp)) {
-          failPlacement("warehouse: costmap blocked the arm deployment");
-          return;
+        for (int i = 0; i <= 8 && !deployment_blocked; ++i) {
+          const double bearing = park.yaw + (slot_bearing - park.yaw) * i / 8.0;
+          geometry_msgs::Point swept_tcp;
+          swept_tcp.x = park.x + reach * std::cos(bearing);
+          swept_tcp.y = park.y + reach * std::sin(bearing);
+          if (!clearBaseMotion(park, 0, 0, &swept_tcp)) deployment_blocked = true;
         }
+      }
+      if (deployment_blocked) {
+        failPlacement("warehouse: costmap blocked the arm deployment");
+        return;
       }
       status("warehouse base stopped, unfolding arm for placement");
       arm(placement_approach_pose_, 1.6);
