@@ -863,3 +863,117 @@ HEAD `42991c9`，同一次 Gazebo 会话内依次跑完三个品类。
 
 首次尝试 `strafe-fx1.v4NGBR` 在 Gazebo 启动阶段抛 `rospy.exceptions.TransportTerminated`，退出码 1，
 没有产生任务结果，与 v65 完整三品类那节的启动抖动是同一类现象。未改动任何代码，重跑即通过。
+
+## 2026-11-26 v67~v70 鲁棒性修复：墙钟预算、逃逸动作与主机核隔离
+
+本轮针对 v66 暴露的三个失败做了归因和修复。核心结论：**三个失败只有一个是代码缺陷，
+其余两个分别是宿主环境劣化与图形会话缺失**，三者都必须分开对待，否则会把环境问题误判成代码回归。
+
+### 一、用量测数据区分"代码失败"与"环境劣化"
+
+先给每次运行算 `task_sim_s / task_wall_s`（仿真秒 / 墙钟秒）。历史健康基线是 0.27~0.55，
+而 v66-rand 第 5~8 个 run 掉到 0.13~0.14：
+
+| run | 比例 | 判定 |
+|---|---|---|
+| v66-rand-1 Food | 0.29 | 健康 |
+| v66-rand-2 Daily（warehouse_exit） | 0.29 | 健康 → 真 bug |
+| v66-rand-3 Electronics（warehouse_ocr） | 0.27 | 健康 → 真 bug |
+| v66-rand-4 Food | 0.22 | 临界 |
+| v66-rand-5~8 | 0.13~0.14 | 环境劣化 → 结论无效 |
+
+这条判据已固化进 `tools/entrance_acceptance/batch-summary.py`：输出 `sim/wall` 列，
+低于 0.20 标 `DEGRADED`，避免把慢主机当成逻辑回归。
+
+### 二、真正的 bug 1：静止判定用仿真钟、预算用墙钟
+
+`waitForStoppedBase()` 的静止窗口是 0.5 s **仿真**时间（`ros::Time`），
+但整体预算只有 5 s **墙钟**（`ros::WallTime`）。在 0.13 倍速下 0.5 s 仿真要 ~3.8 s 墙钟，
+加上减速时间根本不够，于是车明明已经停稳，函数却返回 false，调用点直接判负。
+
+实测证据（v66-rand-2）：
+
+```
+233.852  warehouse exit turn: move_base goal (1.42364,-1.52072) yaw 4.9e-05
+237.260  到位
+238.033  warehouse exit failed after the object settled inside the slot
+```
+
+物块已经落在槽中心 20.5 mm、零接触，仅因"停稳判定超时"整单判 FAIL。
+`waitForSettledCube`（2.0 s 仿真窗口 / 24 s 墙钟）与机械臂 settle（duration+0.4 s 仿真）
+有同样缺陷。
+
+修复：把这三处的墙钟预算放宽到 20 s / 45 s / 45 s，并允许
+`GetModelState` 的真实速度 ≤0.004 m/s 时把窗口缩短到 0.25 s（真实静止优先于采样噪声）。
+
+### 三、真正的 bug 2：安全包络不一致导致逃逸被自己否决
+
+`CollabLocalPlanner` 对激光格预留 0.0725 m，而 `clearBaseMotion` 预留 0.0777 m。
+差 5 mm 就足以让规划器把车停在一个**节点自己认为已经碰撞**的位姿上，
+于是横移和倒车两个兜底都在"after 0 m"处直接放弃（v66-rand-3）：
+
+```
+strafe blocked by occupied cell (0.0375,-2.2125) in the base sweep after 0 m
+original reverse heading blocked by ... after 0 m
+no full safe turn and reverse corridor
+strafe and reverse both blocked; safety stop
+```
+
+修复分两层：
+
+1. 新增 `probeBaseMotion()`，不再直接拒绝，而是**测量侵入深度**。只有当动作
+   从不触碰墙体格、且能让侵入严格变小时才放行——即"只允许从非法位姿往外走"。
+2. 规划器在 `clearance()` 返回 -1.0（中心格落在内切膨胀区内）时，
+   改用不含锥桶预留的几何距离，并只在"不更靠近、不落在真实障碍格"时输出逃逸步。
+
+第一版的逃逸分支有个错误：用 `here >= -0.075` 过滤 `clearance()` 的返回值，
+但该值在膨胀区内是哨兵 **-1.0** 而不是距离，判断永远为假（v66-rand-7 因此仍卡死 10 s）。
+改用真实几何值后生效。
+
+### 四、真正的 bug 3：侵入后速度塌陷成蠕动
+
+`clearance_speed = (0.135 + 3.0*margin) * 1.80` 对负 margin 会线性塌陷。
+反推 v68-rand-2 的实测速度 0.03 m/s 得到 margin ≈ **-0.039**，
+而同批通过的两个 run 在同一位置 margin ≈ 0、速度 0.24 m/s 并顺利滑出。
+0.03 m/s 低于位姿噪声，控制器只能原地抖动直到 `move_base` 报无有效路径。
+
+修复：`margin < 0` 时给 0.10 m/s 下限，仍受原有弧线与转向检查约束；
+`margin >= 0` 时下限为 0，**正常路径行为逐位不变**。
+
+### 五、两个环境问题（不是代码缺陷）
+
+**主机核争用。** `electronics-tools/contacts` 是 Gazebo transport 客户端，
+17 个线程各约 33%，合计约 **380% CPU**，只为统计接触次数。
+它与 `gzserver`（约 260%）一起占满 12 核，把仿真压到 0.13 倍。
+实测把该进程绑到单核后从 380% 降到 99%，输出不变。
+已在 `run-layout.sh` 里固定：`taskset -c 8` 绑观察器，`taskset -c 0-7` 绑 roslaunch。
+
+**图形会话缺失。** VM 重启后停在 GDM 登录界面，`Xorg` 进程数为 0，
+`:0` 不存在、`/run/user/1000/gdm/Xauthority` 也不存在，于是 Gazebo 相机插件无法初始化，
+`pickup_vision` 全程报 `no fresh synchronized pickup RGB-D frame`。
+表现为 v69 全部 6 个 run 都卡在 `nav_pick`，且日志里 `Camera Plugin` 出现 **0 次**
+（正常运行为 8 次）。在桌面登录后立刻恢复。
+
+### 六、验证结果
+
+**定向复现（强证据）。** 用 v68-rand-2 的布局固定成 fixture
+`tools/entrance_acceptance/fixtures/eastwall-stall.layout.json`：
+
+| 批次 | 条件 | 结果 |
+|---|---|---|
+| v69-fix | 修复后，但图形会话缺失 | 6/6 卡 `nav_pick`（相机不工作，不可用） |
+| v70-fix | 修复后，图形会话正常 | **3/3 全部 PASS**（36.9 / 25.1 / 45.4 mm） |
+
+同一布局在修复前必死，修复后全过。且 v70 的三个 run 同样到达 x=2.592 的东墙位置，
+但 `STALLED=0`、`escape step=0`，说明是**正常滑过**而非靠兜底硬拽。
+
+**主机性能一并改善。** 核隔离后 `sim/wall` 达到 **0.60**，高于历史最好值 0.55，
+是 v68 期间（0.19）的三倍。
+
+### 七、仍待处理
+
+- 逃逸兜底的触发覆盖仍不完整：横移递减距离（0.30/0.22/0.16/0.10）、左向横移、
+  以及"两路都堵→安全停车"分支在正常布局下极少触发。
+- `navigation_world.pgm` 与 `scene.pgm` 的墙体位置相差约 0.225 m，全局占用差异 13.2%。
+  两者分别用于导航与碰撞检查，这个偏移是若干边界案例的共同背景，
+  但属于地图配置层面，本轮未改动。
