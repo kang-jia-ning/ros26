@@ -1459,35 +1459,18 @@ class SimCollab {
       // approach heading. Do not apply its full-turn test to other viewpoints.
       const auto check = station == outer_view ? SurveyCheck::TargetPoseAndTurnSpace :
                                                  SurveyCheck::TargetPose;
-      // fix9-rand-1: the fixed order opened with a half turn away from the
-      // approach heading. A cone inside that turn's sweep is a refusal, and the
-      // old code ended the whole station on the first such refusal, so none of
-      // the nearer, admissible headings were ever tried. Sweep outward from the
-      // heading the chassis already holds, and let a refused turn cost one
-      // direction instead of the station.
-      double heading = 0.0;
-      const Pose6 here = poseOf(robot_);
-      if (here.ok) heading = here.yaw;
-      std::vector<double> ordered(std::begin(bearings), std::end(bearings));
-      std::sort(ordered.begin(), ordered.end(), [heading](double a, double b) {
-        return std::abs(wrapAngle(a - heading)) < std::abs(wrapAngle(b - heading));
-      });
-      bool turns_refused = false;
-      for (double yaw : ordered) {
+      for (double yaw : bearings) {
         if (!move_base_client_.getState().isDone()) return false;
         if (!canPlanTo(x, y, yaw)) continue;
         SurveyBlock blocked;
         if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
-          if (blocked == SurveyBlock::TurnSpace) { turns_refused = true; continue; }
+          if (blocked == SurveyBlock::TurnSpace) return false;
           if (blocked == SurveyBlock::TargetPose) continue;
           const Pose6 stopped = poseOf(robot_);
           if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12) break;
         }
-      }
-      if (turns_refused) {
-        status("warehouse OCR viewpoint: every admissible heading needed a turn refused by an obstacle");
       }
       return false;
     };
