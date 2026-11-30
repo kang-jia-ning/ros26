@@ -1382,14 +1382,7 @@ class SimCollab {
     }
 
     // Every category surveys the same aisle. Learn the target only from RGB-D.
-    // fix7-rand-10: the six-heading sweep left a 90 degree blind sector between
-    // -1.57 and 0 rad. The Food board stood 5.25 rad from that viewpoint, i.e.
-    // 31 degrees off the nearest heading, just outside the camera field of view,
-    // so every sweep came back empty although the pose was clear and reachable.
-    // Half-step headings cap the gap at 0.57 rad; each is still a checked
-    // move_base turn with its own costmap clearance test.
-    const double bearings[] = {-PI, -2.6, -2.05, -1.57, -1.0, -0.5,
-                               0.0, 0.5, 1.0, 1.57, 2.05, 2.6};
+    const double bearings[] = {-1.57, -2.05, 0.0, 1.57, 2.05, PI};
     using Station = std::pair<double, double>;
     const std::vector<Station> inner_upstream{{-0.65, -1.70}, {-0.62, -2.40}};
     const std::vector<Station> outer_upstream{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
@@ -1475,13 +1468,6 @@ class SimCollab {
       return false;
     };
     const auto observe_with_recovery = [&](Station station) {
-      // fix7-rand-10: retries and the exhausted flag described the pose where
-      // the previous recovery ran out. Every station passed here is a different
-      // geometry (inner view, outer view, or an aisle grid pose at least 0.28 m
-      // away with a clear full turn), so it gets its own recovery budget;
-      // otherwise one wedged pose failed the whole OCR step.
-      retries = 0;
-      recovery_exhausted = false;
       if (observe(station)) return true;
       while (entrance_stalled_ && retries < 2 && ros::ok()) {
         ++retries;
@@ -1556,11 +1542,9 @@ class SimCollab {
     for (const auto& station : initial) {
       if (std::find(visited.begin(), visited.end(), station) != visited.end()) continue;
       if (observe_with_recovery(station)) return true;
-      // The exhausted flag belongs to this station only; the remaining views
-      // and the aisle grid evaluate physically distinct, turn-clear poses.
-      if (recovery_exhausted) {
-        status("warehouse OCR: recovery exhausted at the current viewpoint; trying the next one");
-      }
+      // Retries are exhausted for this attempt; the grid search below still
+      // evaluates physically distinct, turn-clear poses.
+      if (recovery_exhausted) break;
     }
 
     // When the usual views are blocked or occluded, search physically distinct
@@ -1585,13 +1569,7 @@ class SimCollab {
       }
       if (!std::isfinite(best_distance)) break;
       if (observe_with_recovery(best)) return true;
-      // fix7-rand-10: an exhausted recovery here described this one pose, and
-      // the next grid pose is a different, turn-clear geometry. Try the
-      // remaining poses (bounded by the attempt counter) before giving up.
-      if (recovery_exhausted) {
-        status("warehouse OCR grid: recovery exhausted at (" + std::to_string(best.first) +
-               ", " + std::to_string(best.second) + "); trying the next pose");
-      }
+      if (recovery_exhausted) return false;
     }
     status("warehouse OCR: requested sign was not confirmed");
     return false;
