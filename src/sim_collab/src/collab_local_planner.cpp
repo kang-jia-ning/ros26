@@ -88,12 +88,22 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       return true;
     };
 
-    if (goal_dist >= 0.022 ||
+    // v76-21-12: the chassis stopped 29-30 mm from the pick spot with that
+    // offset directly behind it. The translation branch only accepts forward
+    // or lateral steps, so no candidate existed and the planner emitted a
+    // 0.01 m/s lateral jitter for 420 s while move_base stayed ACTIVE. Treat a
+    // sub-50 mm residual that sits behind the lidar as "at position" so the
+    // checked terminal turn runs instead; a residual that still has a valid
+    // forward/lateral step keeps the original 22 mm threshold.
+    const double goal_ahead = std::cos(yaw) * (goal.position.x - p.x) +
+                              std::sin(yaw) * (goal.position.y - p.y);
+    const bool at_position = goal_dist < 0.022 || (goal_dist < 0.05 && goal_ahead < -1e-9);
+    if (!at_position ||
         std::hypot(goal.position.x - terminal_goal_x_, goal.position.y - terminal_goal_y_) > 0.005 ||
         std::abs(normalized(goal_yaw - terminal_goal_yaw_)) > 0.005) {
       terminal_turn_sign_ = 0;
     }
-    if (goal_dist < 0.022) {
+    if (at_position) {
       if (std::abs(error) < 0.12) {
         terminal_turn_sign_ = 0;
         reached_ = true;

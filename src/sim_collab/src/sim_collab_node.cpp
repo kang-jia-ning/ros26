@@ -728,7 +728,7 @@ class SimCollab {
   /// 到点后 yaw 可能仍差 <0.30 rad（nav 配置的容差），
   /// 取货由 TCP 闭环对位吸收，泊库由 rotateTo 尽力对齐。
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
-                  double timeout = 420.0, bool watch_entrance = false,
+                  double timeout = 180.0, bool watch_entrance = false,
                   SurveyCheck survey_check = SurveyCheck::None,
                   SurveyBlock* survey_block = nullptr) {
     if (survey_block) *survey_block = SurveyBlock::None;
@@ -771,19 +771,23 @@ class SimCollab {
     entrance_stalled_ = false;
     const bool watch_pickup = !watch_entrance &&
         (label == "pickup survey viewpoint" || label == "pickup camera sweep" || label == "pick spot");
-    if (!watch_entrance && !watch_pickup) {
-      done = move_base_client_.waitForResult(ros::Duration(timeout));
-    } else {
+    {
+      // Every goal now runs under this supervised loop, not only the pickup
+      // and entrance labels: v76-21-12 sat 3 cm from a pick spot with the
+      // offset behind the chassis, move_base ACTIVE and a 0.01 m/s jitter for
+      // the whole 420 s budget because nothing supervised that request.
+      //
       // move_base can abort after 5 s. Keep this entrance request supervised
       // across those aborts so the measured 15 s stall window can complete.
       // A real zero Twist counts. move_base may go silent for its 5 s
       // controller retry; preserve the window across that bounded gap only
       // while current laser/costmap data still confirm a live simulation.
-      struct Sample { ros::Time time; double x, y; };
+      struct Sample { ros::Time time; double x, y, yaw; };
       std::deque<Sample> window;
       auto deadline = ros::Time::now() + ros::Duration(timeout);
       ros::Time resend_after;
       ros::Time last_survey_check;
+      ros::Time heading_blocked_since;
       const double stall_seconds = watch_pickup ? 8.0 : 15.0;
       ros::Rate rate(10.0);
       while (ros::ok() && ros::Time::now() < deadline) {
@@ -821,22 +825,48 @@ class SimCollab {
         const bool in_arena = base.ok && base.x >= -2.3 && base.x <= 2.6 &&
                               base.y >= -3.2 && base.y <= 0.6 &&
                               std::hypot(base.x - tx, base.y - ty) > 0.12;
-        const bool supervised = watch_pickup ? base.ok && graspState() != "GRASPING" &&
-            std::hypot(base.x-tx, base.y-ty) > 0.12 : (at_entrance || in_arena);
+        // Position inside the arrival band while the heading never converges.
+        // A checked turn that the costmap refuses is not a stall: recovery
+        // retreats and resends would only bring the chassis back to the same
+        // blocked heading. Hand the station back to its caller, which then
+        // selects the next standoff.
+        const double goal_offset = base.ok ? std::hypot(base.x - tx, base.y - ty) : 1e9;
+        const double heading_error = base.ok ? std::abs(wrapAngle(base.yaw - yaw)) : 0.0;
+        const bool heading_stuck = goal_offset < 0.10 && heading_error > 0.50;
+        if (!heading_stuck) {
+          heading_blocked_since = ros::Time();
+        } else if (heading_blocked_since.isZero()) {
+          heading_blocked_since = now;
+        } else if ((now - heading_blocked_since).toSec() >= 25.0) {
+          move_base_client_.cancelGoal();
+          move_base_client_.waitForResult(ros::Duration(2.0));
+          stopBase();
+          std::ostringstream message;
+          message << label << ": position within " << goal_offset << " m but heading error "
+                  << heading_error << " rad persisted 25 s; giving up this station";
+          status(message.str());
+          return false;
+        }
+        const bool supervised = (watch_pickup ? base.ok && graspState() != "GRASPING" &&
+            std::hypot(base.x-tx, base.y-ty) > 0.12 : (at_entrance || in_arena)) && !heading_stuck;
         if (!supervised || last_cmd.isZero() || (now - last_cmd).toSec() > 6.0 ||
             !freshLocalCostmap()) {
           window.clear();
         } else {
-          window.push_back({now, base.x, base.y});
+          window.push_back({now, base.x, base.y, base.yaw});
           // Maintain a conservative position diameter below 5 cm, including
           // oscillations that a start/end displacement alone would miss.
+          // A stationary checked turn is progress, not a stall: v76-21-13 was
+          // flagged while rotating 2 rad in place at the doorway.
           while (!window.empty()) {
             double xmin = base.x, xmax = base.x, ymin = base.y, ymax = base.y;
+            double yaw_span = 0;
             for (const auto& sample : window) {
               xmin = std::min(xmin, sample.x); xmax = std::max(xmax, sample.x);
               ymin = std::min(ymin, sample.y); ymax = std::max(ymax, sample.y);
+              yaw_span = std::max(yaw_span, std::abs(wrapAngle(sample.yaw - base.yaw)));
             }
-            if (std::hypot(xmax-xmin, ymax-ymin) < 0.05) break;
+            if (std::hypot(xmax-xmin, ymax-ymin) < 0.05 && yaw_span < 0.25) break;
             window.pop_front();
           }
           if (!window.empty() && (now - window.front().time).toSec() >= stall_seconds) {
@@ -874,7 +904,9 @@ class SimCollab {
           }
         }
         if (state.isDone()) {
-          if (!supervised) { done = true; break; }
+          // Only the entrance and pickup requests are resent across a
+          // move_base abort; every other label keeps its fail-fast abort.
+          if (!supervised || !(watch_entrance || watch_pickup)) { done = true; break; }
           if (now >= resend_after) {
             goal.target_pose.header.stamp = now;
             move_base_client_.sendGoal(goal);
@@ -1446,11 +1478,26 @@ class SimCollab {
         status(info.str());
         // 麦轮优先横移：保持车头朝向就不需要转动净空，窄通道里比倒车更容易成立。
         // 横移失败才退回原有的「转头 + 倒车」路径。
-        if (!strafeWarehouseEntrance(retries, candidate) &&
-            !reverseWarehouseEntrance(retries, candidate)) {
-          recovery_exhausted = true;
-          status(info.str() + ": strafe and reverse both blocked; safety stop");
-          return false;
+        // v76-21-19: both local escapes were refused at the aisle mouth and the
+        // search ended without ever trying the alternate upstream set, which is
+        // itself a checked move_base plan from the current pose. Keep going.
+        const bool strafed = strafeWarehouseEntrance(retries, candidate);
+        bool reversed = false;
+        if (!strafed) {
+          reversed = reverseWarehouseEntrance(retries, candidate);
+          if (reversed) {
+            // v76-21-12: a cone 0.37 m behind the door blocked the checked
+            // turn, and the strafe sweep (which includes the folded TCP about
+            // 0.37 m ahead of the chassis) was refused against that cone. The
+            // reverse succeeded, but the resent goal drove straight back into
+            // the same pocket. From the reversed pose the TCP is clear of the
+            // cone, so a lateral step is admissible and changes the approach
+            // lane before the upstream route is replanned.
+            strafeWarehouseEntrance(retries, candidate + " after reverse");
+          }
+        }
+        if (!strafed && !reversed) {
+          status(info.str() + ": strafe and reverse both blocked; trying the alternate upstream route from here");
         }
         // Change the approach topology before resending an OCR viewpoint.
         // These are aisle waypoints, independent of item/sign/object poses.
@@ -1477,7 +1524,8 @@ class SimCollab {
         start.y >= inner_upstream.front().second && freshLocalCostmap()) {
       if (!inner_centre_blocked() && navigate_upstream(inner_upstream, "warehouse initial upstream") &&
           observe_with_recovery(inner_view)) return true;
-      if (recovery_exhausted) return false;
+      // After exhausted retries fall through to the remaining viewpoints and
+      // the aisle grid below instead of failing the OCR step here (v76-21-4).
       if (!move_base_client_.getState().isDone()) {
         stopBase();
         status("warehouse initial upstream: previous navigation goal still active; stopped");
@@ -1488,14 +1536,15 @@ class SimCollab {
       if (inner_centre_blocked()) {
         status("warehouse entrance: occupied inner corridor; trying the outer OCR viewpoint first");
         if (observe_with_recovery(outer_view)) return true;
-        if (recovery_exhausted) return false;
       }
     }
     const Station initial[] = {{1.02, -1.91}, inner_view, outer_view};
     for (const auto& station : initial) {
       if (std::find(visited.begin(), visited.end(), station) != visited.end()) continue;
       if (observe_with_recovery(station)) return true;
-      if (recovery_exhausted) return false;
+      // Retries are exhausted for this attempt; the grid search below still
+      // evaluates physically distinct, turn-clear poses.
+      if (recovery_exhausted) break;
     }
 
     // When the usual views are blocked or occluded, search physically distinct
@@ -2187,7 +2236,8 @@ class SimCollab {
     return false;
   }
 
-  bool reverseWarehouseEntrance(int attempt, const std::string& candidate) {
+  bool reverseWarehouseEntrance(int attempt, const std::string& candidate,
+                                const std::string& where = "") {
     move_base_client_.cancelAllGoals();
     if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
         !move_base_client_.getState().isDone()) { stopBase(); return false; }
@@ -2197,8 +2247,9 @@ class SimCollab {
     if (!start.ok || !linkPose(robot_ + "::tcp_link", tcp)) return false;
     double dx = -0.40 * std::cos(start.yaw), dy = -0.40 * std::sin(start.yaw);
     std::string reason;
-    const std::string label = "warehouse entrance: retry " + std::to_string(attempt) +
-                              "/2 candidate " + candidate;
+    const std::string label = where.empty()
+        ? "warehouse entrance: retry " + std::to_string(attempt) + "/2 candidate " + candidate
+        : where;
     bool reverse_escape = false;
     double reverse_from = 0.0;
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
@@ -2441,7 +2492,12 @@ class SimCollab {
       if (!waitForStoppedBase()) return false;
       if (!waitForLocalCostmap(3.0, ros::Time::now())) return false;
       const Pose6 facing_exit = poseOf(robot_);
-      if (!facing_exit.ok || std::abs(wrapAngle(facing_exit.yaw - departure.yaw)) > 0.18) return false;
+      // The tracker reports success when its checked turn is obstructed but
+      // the heading error is at most 0.30 rad. v76-21-8 stopped at 0.18 rad
+      // after a clean 4 mm placement and this 0.18 gate failed the whole exit.
+      // Accept the tracker's own tolerance here; the corridor below is
+      // re-checked from the measured pose and heading before any motion.
+      if (!facing_exit.ok || std::abs(wrapAngle(facing_exit.yaw - departure.yaw)) > 0.30) return false;
       Pose6 forward_goal;
       std::string reason;
       if (!warehouseExitCorridorClear(facing_exit, departure.distance, false, forward_goal, &reason) &&
@@ -2543,8 +2599,22 @@ class SimCollab {
     for (const auto& station : query.response.plan.poses) {
       const auto& p = station.pose.position;
       if (std::hypot(p.x - candidate.x, p.y - candidate.y) < 0.001) {
-        return canPlanTo(p.x, p.y, candidate.yaw) &&
-               moveBaseTo(p.x, p.y, candidate.yaw, "warehouse park spot", 75.0);
+        if (canPlanTo(p.x, p.y, candidate.yaw) &&
+            moveBaseTo(p.x, p.y, candidate.yaw, "warehouse park spot", 75.0)) return true;
+        // v76-21-8 (replay): move_base stopped 0.13 m short of this candidate
+        // with a 1.2 rad heading error and aborted, although the remaining
+        // motion is a short checked turn then a short checked line. The same
+        // tracker that docks the load can finish this; it publishes its own
+        // velocity and revalidates every step against the costmap.
+        const Pose6 short_stop = poseOf(robot_);
+        if (short_stop.ok &&
+            std::hypot(short_stop.x - candidate.x, short_stop.y - candidate.y) <= 0.25 &&
+            waitForLocalCostmap(3.0) &&
+            finishWarehouseApproach(candidate, "warehouse park spot: checked dock after move_base abort")) {
+          status("warehouse park spot: reached with checked dock after move_base abort");
+          return true;
+        }
+        return false;
       }
       if (!canPlanTo(p.x, p.y, candidate.yaw)) continue;
       if (++tried > 2) break;
@@ -2566,12 +2636,46 @@ class SimCollab {
   bool parkAtWarehouse(const Warehouse& house) {
     // A shorter reach leaves room behind the chassis when a cone blocks
     // turning at the usual stand-off. The sign still defines every centre.
+    // v76-21-3 / v76-21-8: every 0.40/0.48 m candidate of the old 10-pose ring
+    // was boxed in by two cones 0.71 m apart. Half-steps at 45 degrees and a
+    // 0.36 m final ring (arm reach only, nudge 0) open the pockets between
+    // cones; every pose still passes clearBaseMotion, the checked approach and
+    // the deployment/departure tests below before anything is placed.
     const double approaches[][2] = {{0.0, 0.48}, {PI/6, 0.48}, {-PI/6, 0.48},
+                                    {PI/4, 0.48}, {-PI/4, 0.48},
+                                    {PI/3, 0.48}, {-PI/3, 0.48}, {PI/2, 0.48}, {-PI/2, 0.48},
                                     {0.0, 0.40}, {PI/6, 0.40}, {-PI/6, 0.40},
-                                    {PI/3, 0.48}, {-PI/3, 0.48}, {PI/2, 0.48}, {-PI/2, 0.48}};
+                                    {PI/4, 0.40}, {-PI/4, 0.40},
+                                    {PI/3, 0.40}, {-PI/3, 0.40}, {PI/2, 0.40}, {-PI/2, 0.40},
+                                    {0.0, 0.36}, {PI/6, 0.36}, {-PI/6, 0.36},
+                                    {PI/4, 0.36}, {-PI/4, 0.36}, {PI/3, 0.36}, {-PI/3, 0.36}};
     // Keep the original checked tracker as a fallback for arrival headings
     // or tight approach geometries outside the staging pose search.
+    // v76-21-8 (replay): the chassis ended up 0.17 m from a cone, jammed in a
+    // pocket, and 25 standoffs were reissued from that pose with 5 s aborts
+    // each until nav_warehouse failed. Retreat once when the pose already
+    // intrudes, and cap the whole search so the task keeps a usable budget.
+    const auto search_deadline = ros::WallTime::now() + ros::WallDuration(210.0);
+    bool standoff_failed = false;
     for (bool use_staging : {true, false}) for (const auto& approach : approaches) {
+      if (ros::WallTime::now() > search_deadline) {
+        status("warehouse park spot: standoff search time budget exhausted");
+        break;
+      }
+      if (standoff_failed) {
+        const Pose6 jam = poseOf(robot_);
+        const MotionPenetration intrusion = probeBaseMotion(jam, 0.0, 0.0, nullptr);
+        if (jam.ok && intrusion.valid && intrusion.worst > 0.0) {
+          if (!reverseWarehouseEntrance(1, "parking standoff",
+                "warehouse park spot: retreating out of an intruding pose")) {
+            // The pose is wedged but the next candidate is a different
+            // geometry; a failed retreat must not end the search (v76-21-8
+            // replay gave up here with 24 untried standoffs).
+            status("warehouse park spot: retreat blocked; trying the next standoff from this pose");
+          }
+        }
+        standoff_failed = false;
+      }
       const double yaw = wrapAngle(house.yaw + approach[0]);
       const double c = std::cos(yaw), s = std::sin(yaw);
       const double distance = approach[1];
@@ -2588,7 +2692,7 @@ class SimCollab {
       if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018)) continue;
       const bool reached = use_staging ? approachWarehouseParking(candidate) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
-      if (!reached) continue;
+      if (!reached) { standoff_failed = true; continue; }
       if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
       // The front lidar can miss a cone behind the eventual placement pose.
       // Observe the surroundings while still at the wider parking standoff,
