@@ -121,9 +121,15 @@ class SimCollab {
     status_pub_ = nh_.advertise<std_msgs::String>("/sim_collab/status", 5);
 
     cmd_sub_ = nh_.subscribe<geometry_msgs::Twist>("/cmd_vel", 100,
-        [this](const geometry_msgs::Twist::ConstPtr&) {
+        [this](const geometry_msgs::Twist::ConstPtr& msg) {
           std::lock_guard<std::mutex> lock(mtx_);
           last_cmd_stamp_ = ros::Time::now();
+          // Zero Twist still counts as traffic for the stall window, but only a
+          // nonzero command proves the controller is actually trying to move.
+          if (std::abs(msg->linear.x) + std::abs(msg->linear.y) +
+              std::abs(msg->angular.z) > 0.005) {
+            last_moving_cmd_stamp_ = ros::Time::now();
+          }
         });
     scan_sub_ = nh_.subscribe("/scan", 1, &SimCollab::scanCallback, this);
     costmap_sub_ = nh_.subscribe("/move_base/local_costmap/costmap", 1,
@@ -721,7 +727,7 @@ class SimCollab {
   }
 
   enum class SurveyCheck { None, TargetPose, TargetPoseAndTurnSpace };
-  enum class SurveyBlock { None, TargetPose, TurnSpace };
+  enum class SurveyBlock { None, TargetPose, TurnSpace, NoMotion };
 
   /// 用 move_base 导航到目标（场景地图 + 激光避障）。
   /// 返回 false 表示没到（后续应终止任务而不是退化成穿墙的内置导航）。
@@ -766,6 +772,17 @@ class SimCollab {
       status(ss.str());
     }
     move_base_client_.sendGoal(goal);
+    // fix12-rand: a goal the local planner refuses outright (every velocity
+    // candidate collides) sat ACTIVE for the full 15 s stall window and then
+    // triggered a pointless strafe/reverse recovery, at every OCR heading.
+    // Track whether the chassis ever actually moves under this goal so a
+    // pure refusal can be dismissed in 8 s without invoking recovery.
+    const Pose6 motion_start_pose = poseOf(robot_);
+    const ros::Time motion_watch_start = ros::Time::now();
+    bool ever_moved = false;
+    double progress_moved = 0.0, progress_turned = 0.0;
+    ros::Time last_motion_stamp = motion_watch_start;
+    bool escape_attempted = false;
     // 开阔路线全程约 2 分钟（限速 0.22 m/s + 转向），给足裕量
     bool done = false;
     entrance_stalled_ = false;
@@ -812,6 +829,55 @@ class SimCollab {
         const Pose6 base = poseOf(robot_);
         ros::Time last_cmd;
         { std::lock_guard<std::mutex> lock(mtx_); last_cmd = last_cmd_stamp_; }
+        // Fast dismissal of a goal the planner is not executing. A sliding
+        // window, not a latch: the chassis usually does move for a moment
+        // before it wedges against a cone, and the previous "never moved
+        // since acceptance" latch then let a hard stall sit for the full 15 s
+        // window at every OCR heading (fix14-9r1: 4 poses x 15 s idle).
+        if (!watch_pickup) {
+          ros::Time last_moving;
+          { std::lock_guard<std::mutex> lock(mtx_); last_moving = last_moving_cmd_stamp_; }
+          const double moved = (base.ok && motion_start_pose.ok)
+              ? std::hypot(base.x - motion_start_pose.x, base.y - motion_start_pose.y) : 1e9;
+          const double turned = (base.ok && motion_start_pose.ok)
+              ? std::abs(wrapAngle(base.yaw - motion_start_pose.yaw)) : 1e9;
+          if (moved > progress_moved + 0.012 || turned > progress_turned + 0.02) {
+            progress_moved = std::max(moved, progress_moved);
+            progress_turned = std::max(turned, progress_turned);
+            last_motion_stamp = now;
+            ever_moved = true;
+          }
+          const bool commanded = !last_moving.isZero() && last_moving > last_motion_stamp;
+          if (commanded) last_motion_stamp = last_moving;
+          if (!state.isDone() && (now - last_motion_stamp).toSec() >= 5.0) {
+            move_base_client_.cancelGoal();
+            move_base_client_.waitForResult(ros::Duration(2.0));
+            stopBase();
+            entrance_stalled_ = false;
+            if (survey_block) *survey_block = SurveyBlock::NoMotion;
+            status(label + ": no motion for 5s; the planner will not execute this request");
+            // A chassis that walked into a cone pocket cannot be rescued by
+            // another goal: while its own footprint sits inside the inflated
+            // band the local planner rejects every trajectory, whatever the
+            // heading. Back out once so the next pose starts from open space
+            // (fix17-12 stayed pinned nose-first against a cone with a clear
+            // 0.9 m behind it for 250 s and lost the task).
+            if (!escape_attempted) {
+              escape_attempted = true;
+              const Pose6 pinned = poseOf(robot_);
+              geometry_msgs::Point tcp;
+              if (pinned.ok && linkPose(robot_ + "::tcp_link", tcp)) {
+                const MotionPenetration pin = probeBaseMotion(pinned, 0, 0, &tcp);
+                if (pin.valid && pin.worst > 0.0) {
+                  if (reverseWarehouseEntrance(0, "wedged pose", label + ": wedge escape")) {
+                    status(label + ": backed out of the wedge; next pose starts clear");
+                  }
+                }
+              }
+            }
+            return false;
+          }
+        }
         const bool at_entrance = base.ok && base.x >= -1.8 && base.x <= 0.55 &&
                                   base.y >= -2.75 && base.y <= -1.30 &&
                                   std::hypot(base.x - tx, base.y - ty) > 0.12;
@@ -1382,7 +1448,14 @@ class SimCollab {
     }
 
     // Every category surveys the same aisle. Learn the target only from RGB-D.
-    const double bearings[] = {-1.57, -2.05, 0.0, 1.57, 2.05, PI};
+    // fix7-rand-10: the six-heading sweep left two 90 degree blind sectors
+    // (between -1.57 and 0, and between 0 and 1.57). The Food board stood
+    // 5.25 rad from the aisle pose, 31 degrees off the nearest heading, just
+    // outside the camera field of view. Adding only +/- pi/4 caps every gap at
+    // 45 degrees (worst offset 22.5 degrees, inside the ~30 degree half-FOV)
+    // with two extra headings instead of six; the 12-heading variant doubled
+    // the sweep cost and regressed the batch.
+    const double bearings[] = {-2.05, -1.57, -PI/4, 0.0, PI/4, 1.57, 2.05, PI};
     using Station = std::pair<double, double>;
     const std::vector<Station> inner_upstream{{-0.65, -1.70}, {-0.62, -2.40}};
     const std::vector<Station> outer_upstream{{-1.20, -1.75}, {-1.22, -2.65}, {0.45, -2.95}};
@@ -1452,14 +1525,25 @@ class SimCollab {
       // approach heading. Do not apply its full-turn test to other viewpoints.
       const auto check = station == outer_view ? SurveyCheck::TargetPoseAndTurnSpace :
                                                  SurveyCheck::TargetPose;
-      for (double yaw : bearings) {
+      // Sweep outward from the heading the chassis already holds: the nearest
+      // heading needs the smallest checked turn, and a turn an obstacle refuses
+      // costs one direction, not the whole station (fix9-rand-1 opened with a
+      // half turn into a cone and abandoned every nearer heading).
+      double heading = 0.0;
+      const Pose6 here = poseOf(robot_);
+      if (here.ok) heading = here.yaw;
+      std::vector<double> ordered(std::begin(bearings), std::end(bearings));
+      std::sort(ordered.begin(), ordered.end(), [heading](double a, double b) {
+        return std::abs(wrapAngle(a - heading)) < std::abs(wrapAngle(b - heading));
+      });
+      for (double yaw : ordered) {
         if (!move_base_client_.getState().isDone()) return false;
         if (!canPlanTo(x, y, yaw)) continue;
         SurveyBlock blocked;
         if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
-          if (blocked == SurveyBlock::TurnSpace) return false;
+          if (blocked == SurveyBlock::TurnSpace || blocked == SurveyBlock::NoMotion) continue;
           if (blocked == SurveyBlock::TargetPose) continue;
           const Pose6 stopped = poseOf(robot_);
           if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12) break;
@@ -1542,9 +1626,9 @@ class SimCollab {
     for (const auto& station : initial) {
       if (std::find(visited.begin(), visited.end(), station) != visited.end()) continue;
       if (observe_with_recovery(station)) return true;
-      // Retries are exhausted for this attempt; the grid search below still
-      // evaluates physically distinct, turn-clear poses.
-      if (recovery_exhausted) break;
+      // Recovery budget is global (the baseline brake): once exhausted, later
+      // viewpoints still get a cheap observe() with the fast no-motion bail,
+      // just no further strafe/reverse rescue. Do not abort the search here.
     }
 
     // When the usual views are blocked or occluded, search physically distinct
@@ -1569,7 +1653,9 @@ class SimCollab {
       }
       if (!std::isfinite(best_distance)) break;
       if (observe_with_recovery(best)) return true;
-      if (recovery_exhausted) return false;
+      // An exhausted recovery describes the rescue budget, not this pose: the
+      // next grid pose is a different, turn-clear geometry and still gets a
+      // cheap observe(). Bounded by the attempt counter above.
     }
     status("warehouse OCR: requested sign was not confirmed");
     return false;
@@ -2252,6 +2338,7 @@ class SimCollab {
         : where;
     bool reverse_escape = false;
     double reverse_from = 0.0;
+    double reverse_worst_limit = 0.0;
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
       // Same envelope mismatch as in the strafe fallback: the tracker accepted
       // this standoff, so a pure retreat that strictly reduces the intrusion
@@ -2261,9 +2348,16 @@ class SimCollab {
         for (double dist : {0.40, 0.28, 0.18, 0.12, 0.08}) {
           const double ex = -dist * std::cos(start.yaw), ey = -dist * std::sin(start.yaw);
           const MotionPenetration move = probeBaseMotion(start, ex, ey, &tcp);
-          if (!move.valid || move.wall || move.worst > here.worst + 1e-6) continue;
+          if (!move.valid || move.wall || move.worst > here.worst + 0.030) continue;
           if (here.end - move.end <= 0) continue;
           dx = ex; dy = ey; reverse_escape = true; reverse_from = here.end;
+          // fix14-9r1: wedged nose-first against a cone, the retreat grew the
+          // worst penetration by a few millimetres as the rear corner swept
+          // past a second cone, so the strict "never worse" guard aborted a
+          // physically safe retreat (rear scan clear at 0.9 m) and left the
+          // task with no exit at all. Tolerate that wobble as long as the
+          // retreat as a whole reduces the intrusion.
+          reverse_worst_limit = here.worst + 0.030;
           std::ostringstream esc;
           esc << label << ": reverse escape " << dist << "m (start pose already intrudes "
               << here.worst << " m, end intrusion " << move.end << " m)";
@@ -2327,7 +2421,7 @@ class SimCollab {
       }
       if (reverse_escape) {
         const MotionPenetration move = probeBaseMotion(base, ex, ey, &tcp);
-        if (!move.valid || move.wall || move.worst > reverse_from + 1e-6) {
+        if (!move.valid || move.wall || move.worst > reverse_worst_limit) {
           stopBase();
           status(label + ": reverse escape stopped by changed obstacle or wall return");
           return false;
@@ -3350,6 +3444,7 @@ class SimCollab {
 
   std::mutex mtx_;
   ros::Time last_cmd_stamp_;
+  ros::Time last_moving_cmd_stamp_;
   bool entrance_stalled_ = false;
   int pickup_recoveries_ = 0;
   bool forward_escape_started_=false;

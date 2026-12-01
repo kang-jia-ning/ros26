@@ -220,6 +220,24 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         const double margin = swept_translation(tx, ty, angle);
         if (margin >= 0) return {tx, ty, margin};
       }
+      // The route bends around an obstacle while every straight chord to it
+      // clips that obstacle: navfn only avoids lethal cells, this planner also
+      // reserves the cone ground base. Standing still here costs the whole
+      // task, because move_base then reports "no valid control" and aborts.
+      // Walk the same candidates from the nearest instead, so a short chord
+      // that stays inside the curve is acceptable and the route resumes on
+      // the next control cycle.
+      for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+        const auto& q = **it;
+        const double tx = q.x - p.x, ty = q.y - p.y;
+        if (c * tx + s * ty < -1e-9) continue;
+        const double margin = swept_translation(tx, ty, angle);
+        if (margin >= 0) {
+          ROS_INFO_THROTTLE(2.0, "CollabLocalPlanner: following the route in a %.3f m chord at (%.3f, %.3f) because every longer chord clips an obstacle",
+                            std::hypot(tx, ty), p.x, p.y);
+          return {tx, ty, margin};
+        }
+      }
       return {};
     };
 
