@@ -727,7 +727,7 @@ class SimCollab {
   }
 
   enum class SurveyCheck { None, TargetPose, TargetPoseAndTurnSpace };
-  enum class SurveyBlock { None, TargetPose, TurnSpace, NoMotion };
+  enum class SurveyBlock { None, TargetPose, TurnSpace, NoMotion, Wedged };
 
   /// 用 move_base 导航到目标（场景地图 + 激光避障）。
   /// 返回 false 表示没到（后续应终止任务而不是退化成穿墙的内置导航）。
@@ -871,6 +871,12 @@ class SimCollab {
                 if (pin.valid && pin.worst > 0.0) {
                   if (reverseWarehouseEntrance(0, "wedged pose", label + ": wedge escape")) {
                     status(label + ": backed out of the wedge; next pose starts clear");
+                    // This station is a trap, not a heading problem: the same
+                    // pose was already refused once, and retrying its other
+                    // headings walks straight back into the pocket (fix19-5
+                    // spent 300 s in that loop). Tell the caller to abandon
+                    // the whole viewpoint and move on to the next grid point.
+                    if (survey_block) *survey_block = SurveyBlock::Wedged;
                   }
                 }
               }
@@ -1543,6 +1549,7 @@ class SimCollab {
         if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
           if (waitForStoppedBase() && readWarehouse(category, house)) return true;
         } else {
+          if (blocked == SurveyBlock::Wedged) return false;
           if (blocked == SurveyBlock::TurnSpace || blocked == SurveyBlock::NoMotion) continue;
           if (blocked == SurveyBlock::TargetPose) continue;
           const Pose6 stopped = poseOf(robot_);
@@ -2339,6 +2346,21 @@ class SimCollab {
     bool reverse_escape = false;
     double reverse_from = 0.0;
     double reverse_worst_limit = 0.0;
+    if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+      // The full 0.4 m corridor is blocked, but a shorter retreat often is
+      // not, and a 0.1 m shift is enough for the standoff search to clear its
+      // next sweep. fix20-5 carried a cube in a pocket between the aisle wall
+      // and a cone behind it: reversing 0.4 m always hit that cone, so every
+      // standoff was refused and the task ended as nav_warehouse.
+      for (double dist : {0.28, 0.18, 0.12, 0.08}) {
+        const double ex = -dist * std::cos(start.yaw), ey = -dist * std::sin(start.yaw);
+        if (!clearBaseMotion(start, ex, ey, &tcp, &reason)) continue;
+        dx = ex; dy = ey;
+        status(label + ": short retreat " + std::to_string(dist) +
+               "m (full 0.4 m corridor blocked by " + reason + ")");
+        break;
+      }
+    }
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
       // Same envelope mismatch as in the strafe fallback: the tracker accepted
       // this standoff, so a pure retreat that strictly reduces the intrusion
