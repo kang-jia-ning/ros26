@@ -2841,11 +2841,21 @@ class SimCollab {
       const Pose6 survey_pose = poseOf(robot_);
       if (!survey_pose.ok) return false;
       status("warehouse park spot: checking surrounding obstacles before deployment");
+      // A standoff that cannot complete the survey rotation is already touching
+      // something: on fix24-rand-3-Electronics the park survey ABORTED and the
+      // very next TCP guide hit occupied cell (2.0125,-2.2625) after 0.02 m,
+      // losing the placement. Reject the standoff instead of unfolding here.
+      bool survey_clear = true;
       for (double offset : {PI/2, -PI/2}) {
         const bool reached = moveBaseTo(survey_pose.x, survey_pose.y,
                                         wrapAngle(yaw + offset), "warehouse park survey", 12.0);
         if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
-        if (!reached) break;
+        if (!reached) { survey_clear = false; break; }
+      }
+      if (!survey_clear) {
+        status("warehouse park spot: rejecting a standoff that cannot survey a turn");
+        standoff_failed = true;
+        continue;
       }
       // A newly seen obstacle can limit the scan. Return along a checked turn
       // and assess the departure including a lateral step at this standoff.
