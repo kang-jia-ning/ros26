@@ -1653,7 +1653,7 @@ class SimCollab {
           if (distance >= best_distance ||
               std::any_of(visited.begin(), visited.end(), [&](const Station& past) {
                 return std::hypot(x - past.first, y - past.second) < 0.28;
-              }) || !surveyTurnClear(x, y)) continue;
+              }) || surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) continue;
           best = {x, y};
           best_distance = distance;
         }
@@ -1792,6 +1792,30 @@ class SimCollab {
 
   bool surveyTurnClear(double x, double y) {
     return surveyTurnSpace(x, y) == SurveyTurnSpace::Clear;
+  }
+
+  // The local costmap is a rolling window around the chassis, so a pose a
+  // couple of metres away cannot be judged from here: probeBaseMotion bails
+  // out with valid=false and every clearance test returns false, which reads
+  // as "blocked" to the callers. Answer that question separately so a distant
+  // but unknown pose is approached instead of dropped.
+  bool localWindowCovers(double x, double y) {
+    const auto map = freshLocalCostmap();
+    if (!map) return false;
+    const auto& info = map->info;
+    const double resolution = info.resolution;
+    const double ox = info.origin.position.x, oy = info.origin.position.y;
+    // Widest sweep probeBaseMotion ever uses: the extended TCP plus its margin.
+    const double margin = 0.50;
+    for (double sx : {-margin, margin}) {
+      for (double sy : {-margin, margin}) {
+        const double ix = (x + sx - ox) / resolution;
+        const double iy = (y + sy - oy) / resolution;
+        if (ix < 0.0 || iy < 0.0 || ix > static_cast<double>(info.width) ||
+            iy > static_cast<double>(info.height)) return false;
+      }
+    }
+    return true;
   }
 
   // A target cube is a laser obstacle at the moment the arm reaches for it.
@@ -2805,7 +2829,8 @@ class SimCollab {
       extended_tcp.x = x + 0.37 * c;
       extended_tcp.y = y + 0.37 * s;
       const double nudge = distance - 0.36;
-      if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018)) continue;
+      if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018) &&
+          localWindowCovers(x, y)) continue;
       const bool reached = use_staging ? approachWarehouseParking(candidate) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
       if (!reached) { standoff_failed = true; continue; }
