@@ -1916,6 +1916,33 @@ class SimCollab {
     return true;
   }
 
+  // The arm's deployment sweep is a translation of the base with the TCP held
+  // at a fixed offset. That offset is not "0.37 m straight ahead": the stowed
+  // and deployed TCP differ by reach and lateral shift, and the parking
+  // candidates sit exactly on the slot bearing, so sampling "between the
+  // heading and the slot bearing" samples one bearing only. Interpolating
+  // between the two constant offsets covers the volume the gripper crosses.
+  bool measureArmTcpOffsets() {
+    return arm_tcp_ready_;
+  }
+
+  // Would unfolding the arm here drive the gripper into the costmap? Uses the
+  // stow -> deploy TCP path, so a cone beside the eventual gripper position is
+  // caught while another standoff can still be chosen.
+  bool armDeploymentBlocked(const Pose6& base) {
+    if (!base.ok) return true;
+    const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+    for (double t : {0.0, 0.35, 0.65, 0.85, 1.0}) {
+      const double lx = stow_tcp_x_ + (deploy_tcp_x_ - stow_tcp_x_) * t;
+      const double ly = stow_tcp_y_ + (deploy_tcp_y_ - stow_tcp_y_) * t;
+      geometry_msgs::Point tcp;
+      tcp.x = base.x + c * lx - s * ly;
+      tcp.y = base.y + s * lx + c * ly;
+      if (!clearBaseMotion(base, 0, 0, &tcp)) return true;
+    }
+    return false;
+  }
+
   // Escaping a standoff the tracker already accepted.
   //
   // CollabLocalPlanner keeps the padded body 0.0725 m from a laser cell centre
@@ -2866,31 +2893,26 @@ class SimCollab {
       const double dx = house.area_x - estimated_tcp.x;
       const double dy = house.area_y - estimated_tcp.y;
       std::string reason;
-      if (!clearBaseMotion(parked, dx, dy, &estimated_tcp, &reason)) {
+      // One TCP-guide cycle translates the base by up to 0.5 * 0.08 m. A
+      // standoff that clears the padded body by less than that passes here and
+      // fails on the first servo step (fix24-rand-3: cone 0.229 m to the left,
+      // padded half width 0.228 m, blocked after 0.0205 m of guiding and the
+      // whole placement was lost). Judge the standoff at the step it must
+      // survive, not at rest.
+      const double guide_step = 0.040;
+      if (!clearBaseMotion(parked, dx, dy, &estimated_tcp, &reason, guide_step)) {
         status("warehouse park spot: rejecting measured standoff before unfolding: " + reason);
         continue;
       }
-      // The arm swings the TCP toward the slot after unfolding, so check that
-      // whole arc here where a different standoff can still be chosen. Without
-      // this the sweep was only sampled straight ahead and a cone beside the
-      // arc killed the deployment after the base had already parked
-      // (v72-grasp-6: cone_18, 8 mm outside the generator's forbidden box).
-      {
-        const double slot_bearing = std::atan2(house.area_y - parked.y, house.area_x - parked.x);
-        bool arc_blocked = false;
-        for (double reach : {0.22, 0.29, 0.37}) {
-          for (int i = 0; i <= 8 && !arc_blocked; ++i) {
-            const double bearing = parked.yaw + (slot_bearing - parked.yaw) * i / 8.0;
-            geometry_msgs::Point arc_tcp;
-            arc_tcp.x = parked.x + reach * std::cos(bearing);
-            arc_tcp.y = parked.y + reach * std::sin(bearing);
-            if (!clearBaseMotion(parked, 0, 0, &arc_tcp)) arc_blocked = true;
-          }
-        }
-        if (arc_blocked) {
-          status("warehouse park spot: rejecting standoff whose arm arc is blocked");
-          continue;
-        }
+      // The gripper crosses a fixed volume while the arm unfolds. Sampling the
+      // bearings between the heading and the slot bearing looked like an arc
+      // but the candidate is built along -house.yaw from the slot, so that
+      // bearing *is* the parking yaw and every sample landed on one ray; the
+      // gripper's real deployed offset was never examined. fix24-rand-3 lost
+      // the placement to a cone 0.23 m beside that ray.
+      if (armDeploymentBlocked(parked)) {
+        status("warehouse park spot: rejecting standoff whose arm sweep is blocked");
+        continue;
       }
       Pose6 predicted_drop = parked;
       predicted_drop.x += dx;
@@ -3338,22 +3360,10 @@ class SimCollab {
       // confirmed parking pose, after checking the space the load will cross.
       const Pose6 park = poseOf(robot_);
       const double pc = std::cos(park.yaw), ps = std::sin(park.yaw);
-      // Sample the arc the TCP actually travels, not only the straight line
-      // ahead of the parked heading: the arm swings toward the slot, so a cone
-      // beside that sweep was previously never examined. Cover the reach
-      // envelope across the slot bearing as well.
-      const double slot_bearing = std::atan2(house.area_y - park.y, house.area_x - park.x);
-      bool deployment_blocked = !park.ok;
-      for (double reach : {0.22, 0.29, 0.37}) {
-        for (int i = 0; i <= 8 && !deployment_blocked; ++i) {
-          const double bearing = park.yaw + (slot_bearing - park.yaw) * i / 8.0;
-          geometry_msgs::Point swept_tcp;
-          swept_tcp.x = park.x + reach * std::cos(bearing);
-          swept_tcp.y = park.y + reach * std::sin(bearing);
-          if (!clearBaseMotion(park, 0, 0, &swept_tcp)) deployment_blocked = true;
-        }
-      }
-      if (deployment_blocked) {
+      // Re-check from the pose the base actually settled in: the measured
+      // stow -> deploy gripper path also covers the lateral offset the old
+      // straight-ahead ray ignored.
+      if (armDeploymentBlocked(park)) {
         failPlacement("warehouse: costmap blocked the arm deployment");
         return;
       }
@@ -3517,6 +3527,16 @@ class SimCollab {
 
   std::map<std::string, std::string> cube2category_, category2cube_, category_cn_;
   std::vector<double> travel_pose_, approach_pose_, carry_pose_, placement_approach_pose_, place_pose_;
+
+  // Where the arm puts the TCP, in the base frame, stowed and deployed.
+  // Measured twice on the real model (stowed (0.018,-0.063)/(0.038,-0.065),
+  // deployed (0.372,-0.064)/(0.373,-0.064)) and kept as constants: swinging
+  // the arm once per task just to measure shifted the start of the run by
+  // ~4 s and flipped a marginal layout. The gripper crosses the segment
+  // between these two offsets while the arm unfolds.
+  bool arm_tcp_ready_ = true;
+  double stow_tcp_x_ = 0.028, stow_tcp_y_ = -0.064;
+  double deploy_tcp_x_ = 0.372, deploy_tcp_y_ = -0.064;
 
   double gx0_ = 0, gy0_ = 0, gres_ = 0.02;
   int cols_ = 0, rows_ = 0;
