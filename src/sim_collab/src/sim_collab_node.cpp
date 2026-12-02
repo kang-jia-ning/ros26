@@ -1573,12 +1573,19 @@ class SimCollab {
         return std::abs(wrapAngle(a - heading)) < std::abs(wrapAngle(b - heading));
       });
       bool reframed = false;
+      // A five-second refusal describes one heading, not a new approach.
+      // Retain the entrance supervisor's 15 s idle window across goals at
+      // this station only. Actual movement, a successful read pose or stale
+      // observation must not be accumulated as evidence of an entrance jam.
+      ros::Time idle_since;
       for (size_t i = 0; i < ordered.size(); ++i) {
         const double yaw = ordered[i];
         if (!move_base_client_.getState().isDone()) return false;
         if (!canPlanTo(x, y, yaw)) continue;
         SurveyBlock blocked;
+        const ros::Time sent = ros::Time::now();
         if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
+          idle_since = ros::Time();
           if (!waitForStoppedBase()) continue;
           double correction;
           if (readWarehouse(category, house, correction)) return true;
@@ -1598,7 +1605,29 @@ class SimCollab {
           }
         } else {
           if (blocked == SurveyBlock::Wedged) return false;
-          if (blocked == SurveyBlock::TurnSpace || blocked == SurveyBlock::NoMotion) continue;
+          if (blocked == SurveyBlock::NoMotion) {
+            const Pose6 base = poseOf(robot_);
+            const ros::Time now = ros::Time::now();
+            ros::Time moving, traffic;
+            { std::lock_guard<std::mutex> lock(mtx_); moving = last_moving_cmd_stamp_; traffic = last_cmd_stamp_; }
+            if (retries < 2 && move_base_client_.getState().isDone() && validRecoveryPose(base) &&
+                base.x >= -1.8 && base.x <= 0.55 && base.y >= -2.75 && base.y <= -1.30 &&
+                std::hypot(base.x-x, base.y-y) > 0.12 && here.ok &&
+                std::hypot(base.x-here.x, base.y-here.y) < 0.05 &&
+                std::abs(wrapAngle(base.yaw-here.yaw)) < 0.25 && base.speed <= 0.004 &&
+                !traffic.isZero() && (now-traffic).toSec() <= 6.0 && freshLocalCostmap() &&
+                moving < sent && (idle_since.isZero() || moving < idle_since)) {
+              if (idle_since.isZero()) idle_since = sent;
+              if ((now-idle_since).toSec() >= 15.0) {
+                entrance_stalled_ = true;
+                status("warehouse entrance: stopped short across survey headings for 15s; using existing recovery");
+                return false;
+              }
+            } else idle_since = ros::Time();
+            continue;
+          }
+          idle_since = ros::Time();
+          if (blocked == SurveyBlock::TurnSpace) continue;
           if (blocked == SurveyBlock::TargetPose) continue;
           const Pose6 stopped = poseOf(robot_);
           if (!stopped.ok || std::hypot(stopped.x - x, stopped.y - y) > 0.12) break;
