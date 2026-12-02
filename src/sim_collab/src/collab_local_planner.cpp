@@ -797,6 +797,23 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       return true;
     }
 
+    // Turning upstream only solves the arrival heading. The stopped dock
+    // still has to connect yaw and both side views before it can unload.
+    // Any two clear arcs connect all three headings; do not demand a full
+    // revolution. Allow for the checked dock's 8 mm stopping tolerance.
+    const auto dock_arc = [&](double offset, double sweep) {
+      double margin = 0.15;
+      return checkedTurn(collision, goal.x, goal.y, yaw + offset, sweep, margin) &&
+             margin >= 0.008;
+    };
+    const bool left = dock_arc(0.0, M_PI/2);
+    const bool right = dock_arc(0.0, -M_PI/2);
+    if (!(left && right) && !((left || right) && dock_arc(M_PI/2, M_PI))) {
+      ROS_DEBUG("Parking approach skipped: survey arcs disconnected at (%.3f, %.3f)",
+                goal.x, goal.y);
+      return true;
+    }
+
     struct Station { double x, y, score; };
     std::vector<Station> stations;
     for (double distance : {0.24, 0.36, 0.48, reach}) {
