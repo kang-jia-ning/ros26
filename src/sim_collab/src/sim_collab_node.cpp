@@ -1270,13 +1270,29 @@ class SimCollab {
     // Use the same camera views for every category. When the primary photos
     // agree, defer the rear lidar sweep until a pickup route needs it.
     struct View { double yaw; bool photograph; };
-    const double stations[][2] = {{kPickupSurveyX, kPickupSurveyY}, {-1.45, -0.66}};
+    std::vector<std::pair<double, double>> stations = {
+        {kPickupSurveyX, kPickupSurveyY}, {-1.45, -0.66}};
+    // A hard-coded pair of survey spots cannot survive a random layout: if a
+    // cone lands beside them the base cannot rotate and the sweep dies after
+    // two frames while the item sits in the un-photographed quadrant. Add a
+    // coarse ring around the nominal spot so the generator has alternatives.
+    for (double d : {0.22, 0.40}) {
+      for (int k = 0; k < 8; ++k) {
+        const double a = k * PI / 4.0;
+        stations.emplace_back(kPickupSurveyX + d * std::cos(a),
+                              kPickupSurveyY + d * std::sin(a));
+      }
+    }
     const View primary[] = {{0.29, true}, {1.48, true}, {2.69, true}};
     const View backup[] = {{0.29, true}, {1.08, true}, {1.48, true}, {2.23, true},
                            {2.69, true}, {-2.80, true}, {-2.02, true},
                            {-1.24, true}, {-0.46, true}, {0.29, false}};
-    for (size_t attempt = 0; attempt < sizeof(stations) / sizeof(*stations); ++attempt) {
-      const double x = stations[attempt][0], y = stations[attempt][1];
+    for (size_t attempt = 0; attempt < stations.size(); ++attempt) {
+      const double x = stations[attempt].first, y = stations[attempt].second;
+      if (localWindowCovers(x, y) && !turnClear(x, y)) {
+        status("pickup survey: spot cannot rotate, trying another standoff");
+        continue;
+      }
       const View* sweep = attempt == 0 ? primary : backup;
       const size_t count = attempt == 0 ? sizeof(primary) / sizeof(*primary)
                                         : sizeof(backup) / sizeof(*backup);
@@ -1287,9 +1303,9 @@ class SimCollab {
       std::string label;
       bool complete = true;
       for (size_t i = 0; i < count; ++i) {
-        if (i > 0 && !moveBaseTo(x, y, sweep[i].yaw, "pickup camera sweep", 12.0)) {
+        if (i > 0 && !moveBaseTo(x, y, sweep[i].yaw, "pickup camera sweep", 20.0)) {
           complete = false;
-          break;
+          continue;
         }
         if (!sweep[i].photograph) continue;
         if (!waitForStoppedBase()) {
@@ -1310,7 +1326,7 @@ class SimCollab {
         }
         if (observation_motion_failed_) return false;
       }
-      if (complete && observed.ok) {
+      if (observed.ok) {
         survey_deferred = (attempt == 0);
         cube = observed;
         std::ostringstream message;
