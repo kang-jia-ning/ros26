@@ -3169,6 +3169,7 @@ class SimCollab {
         own_cube.x = initial_cube.x;
         own_cube.y = initial_cube.y;
         own_cube.radius = 0.075;
+        own_cube.set = true;
         const bool closing_in = (dx * world.x() + dy * world.y()) > 0.0;
         if (!clearBaseMotion(base, dx, dy, nullptr, &reason, 0.0,
                              closing_in ? &own_cube : nullptr)) {

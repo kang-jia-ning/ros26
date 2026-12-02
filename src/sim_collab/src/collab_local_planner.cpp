@@ -477,7 +477,9 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
    public:
     CollisionSnapshot(costmap_2d::Costmap2DROS* costmap,
                       double min_x, double min_y, double max_x, double max_y)
-        : grid_(costmap->getCostmap()), cell_pad_(0.5 * grid_->getResolution()) {
+        : grid_(costmap->getCostmap()),
+          cell_pad_(0.5 * grid_->getResolution()),
+          raster_pad_(0.015 + grid_->getResolution() / std::sqrt(2.0)) {
       const auto& footprint = costmap->getRobotFootprint();
       for (const auto& point : footprint) {
         front_ = std::max(front_, point.x);
@@ -514,9 +516,10 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
                      walls->getCost(wx, wy) >= costmap_2d::LETHAL_OBSTACLE;
             }
           }
-          // Cone ground bases extend beyond their laser-height surfaces;
-          // use the same 0.045 m reserve as sim_collab_node::clearBaseMotion, so a
-          // navfn route that the node accepts is not vetoed by the tracker.
+          // Cone ground bases extend beyond their laser-height surfaces, and
+          // the node's cell_margin (0.015 + res/sqrt(2)) is wider than half a
+          // raster cell; clearance() applies that same pad so the two modules
+          // agree on the effective reserve, not only on the 0.045 constant.
           obstacles_.push_back({cell.x, cell.y, wall ? 0.0 : 0.045});
         }
       }
@@ -547,12 +550,12 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       double nearest = 0.15;
       for (const auto& point : obstacles_) {
         const double ox = point.x - x, oy = point.y - y;
-        if (std::abs(ox) > radius_ + nearest + cell_pad_ ||
-            std::abs(oy) > radius_ + nearest + cell_pad_) continue;
+        if (std::abs(ox) > radius_ + nearest + raster_pad_ ||
+            std::abs(oy) > radius_ + nearest + raster_pad_) continue;
         const double bx = c * ox + s * oy, by = -s * ox + c * oy;
         const double edge = std::max(std::max(bx - front_, rear_ - bx),
                                      std::abs(by) - half_width_);
-        nearest = std::min(nearest, edge - cell_pad_);
+        nearest = std::min(nearest, edge - raster_pad_);
         if (nearest < 0) break;
       }
       return nearest;
@@ -567,12 +570,12 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       double nearest = 0.15;
       for (const auto& point : obstacles_) {
         const double ox = point.x - x, oy = point.y - y;
-        if (std::abs(ox) > radius_ + nearest + cell_pad_ + point.reserve ||
-            std::abs(oy) > radius_ + nearest + cell_pad_ + point.reserve) continue;
+        if (std::abs(ox) > radius_ + nearest + raster_pad_ + point.reserve ||
+            std::abs(oy) > radius_ + nearest + raster_pad_ + point.reserve) continue;
         const double bx = c * ox + s * oy, by = -s * ox + c * oy;
         const double edge = std::max(std::max(bx - front_, rear_ - bx),
                                      std::abs(by) - half_width_);
-        nearest = std::min(nearest, edge - cell_pad_ - point.reserve);
+        nearest = std::min(nearest, edge - raster_pad_ - point.reserve);
         if (nearest < 0) break;
       }
       return nearest;
@@ -582,6 +585,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     struct Obstacle { double x, y, reserve; };
     costmap_2d::Costmap2D* grid_;
     double cell_pad_;
+    double raster_pad_ = 0;
     double front_ = 0, rear_ = 0, half_width_ = 0, radius_ = 0;
     std::vector<Obstacle> obstacles_;
     bool valid_ = false;
