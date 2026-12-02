@@ -2107,9 +2107,9 @@ class SimCollab {
           const double margin = cell_margin + (wall ? 0.0 : 0.045);
           const double lx = c * (wx - x) + s * (wy - y);
           const double ly = -s * (wx - x) + c * (wy - y);
-          const double body = std::max(std::max(lx - (0.19 + margin), (-0.165 - margin) - lx),
-                                       std::abs(ly) - (0.133 + margin));
-          double depth = body;
+          // Positive only *inside* all four faces, like the TCP depth below.
+          double depth = std::min({(0.19 + margin) - lx, lx - (-0.165 - margin),
+                                   (0.133 + margin) - std::abs(ly)});
           if (tcp) {
             const double tip = 0.050 + margin -
                 std::hypot(wx - tcp->x - mx, wy - tcp->y - my);
