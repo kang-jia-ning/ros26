@@ -736,7 +736,7 @@ class SimCollab {
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
                   double timeout = 180.0, bool watch_entrance = false,
                   SurveyCheck survey_check = SurveyCheck::None,
-                  SurveyBlock* survey_block = nullptr) {
+                  SurveyBlock* survey_block = nullptr, bool transit_waypoint = false) {
     if (survey_block) *survey_block = SurveyBlock::None;
     if (!use_move_base_ || !move_base_client_.waitForServer(ros::Duration(5.0))) {
       status(label + ": move_base unavailable");
@@ -851,9 +851,20 @@ class SimCollab {
           if (commanded) last_motion_stamp = last_moving;
           if (!state.isDone() && (now - last_motion_stamp).toSec() >= 5.0) {
             move_base_client_.cancelGoal();
-            move_base_client_.waitForResult(ros::Duration(2.0));
+            const bool inactive = move_base_client_.waitForResult(ros::Duration(2.0));
             stopBase();
             entrance_stalled_ = false;
+            // Only aisle transit points have no observation or manipulation
+            // at their requested heading. Do not retreat from an attained XY
+            // just because the final in-place turn cannot be executed.
+            if (transit_waypoint && base.ok && std::hypot(base.x-tx, base.y-ty) < 0.022) {
+              if (!inactive || !waitForStoppedBase()) return false;
+              const Pose6 stopped = poseOf(robot_);
+              if (stopped.ok && std::hypot(stopped.x-tx, stopped.y-ty) < 0.022) {
+                status(label + ": transit XY reached and stopped; next leg uses measured heading");
+                return true;
+              }
+            }
             if (survey_block) *survey_block = SurveyBlock::NoMotion;
             status(label + ": no motion for 5s; the planner will not execute this request");
             // A chassis that walked into a cone pocket cannot be rescued by
@@ -1528,7 +1539,8 @@ class SimCollab {
           return false;
         }
         if (!canPlanTo(point.first, point.second, yaw) ||
-            !moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true)) {
+            !moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true,
+                        SurveyCheck::None, nullptr, true)) {
           status(waypoint + ": failed");
           return false;
         }
