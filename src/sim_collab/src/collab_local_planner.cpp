@@ -515,8 +515,9 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
             }
           }
           // Cone ground bases extend beyond their laser-height surfaces;
-          // keep the existing 0.060 m reserve and half-cell pad unchanged.
-          obstacles_.push_back({cell.x, cell.y, wall ? 0.0 : 0.060});
+          // use the same 0.045 m reserve as sim_collab_node::clearBaseMotion, so a
+          // navfn route that the node accepts is not vetoed by the tracker.
+          obstacles_.push_back({cell.x, cell.y, wall ? 0.0 : 0.045});
         }
       }
       valid_ = true;
