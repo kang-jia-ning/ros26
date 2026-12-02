@@ -1587,6 +1587,8 @@ class SimCollab {
       // this station only. Actual movement, a successful read pose or stale
       // observation must not be accumulated as evidence of an entrance jam.
       ros::Time idle_since;
+      std::vector<double> unreached_headings;
+      bool reached_viewpoint = false;
       for (size_t i = 0; i < ordered.size(); ++i) {
         const double yaw = ordered[i];
         if (!move_base_client_.getState().isDone()) return false;
@@ -1598,6 +1600,17 @@ class SimCollab {
           if (!waitForStoppedBase()) continue;
           double correction;
           if (readWarehouse(category, house, correction)) return true;
+          if (!reached_viewpoint) {
+            // A refusal far from the station did not expose its camera view.
+            // Once actually stopped here, restore only those unobserved slots,
+            // once, after the remaining sweep. Never repeat a failed OCR read.
+            reached_viewpoint = true;
+            ordered.insert(ordered.end(), unreached_headings.begin(), unreached_headings.end());
+            if (!unreached_headings.empty()) {
+              status("warehouse OCR: reached station; restoring " +
+                     std::to_string(unreached_headings.size()) + " headings never observed in transit");
+            }
+          }
           if (!reframed && i+1 < ordered.size() && std::abs(correction) > 0.12) {
             const Pose6 measured = poseOf(robot_);
             if (!measured.ok) continue;
@@ -1616,6 +1629,8 @@ class SimCollab {
           if (blocked == SurveyBlock::Wedged) return false;
           if (blocked == SurveyBlock::NoMotion) {
             const Pose6 base = poseOf(robot_);
+            if (!reached_viewpoint && base.ok && std::hypot(base.x-x, base.y-y) > 0.12)
+              unreached_headings.push_back(yaw);
             const ros::Time now = ros::Time::now();
             ros::Time moving, traffic;
             { std::lock_guard<std::mutex> lock(mtx_); moving = last_moving_cmd_stamp_; traffic = last_cmd_stamp_; }
