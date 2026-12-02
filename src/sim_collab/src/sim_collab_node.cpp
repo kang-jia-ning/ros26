@@ -1443,7 +1443,8 @@ class SimCollab {
     return std::hypot(end.x - x, end.y - y) <= 0.025;
   }
 
-  bool readWarehouse(const std::string& category, Warehouse& house) {
+  bool readWarehouse(const std::string& category, Warehouse& house, double& correction) {
+    correction = 0.0;
     sim_collab::DetectWarehouse query;
     query.request.category = category;
     if (!detect_warehouse_.call(query)) {
@@ -1453,6 +1454,7 @@ class SimCollab {
     const auto& result = query.response;
     const auto& marker = result.marker;
     if (!result.found || marker.header.frame_id != "map") {
+      if (!result.found && std::isfinite(result.recenter_yaw)) correction = result.recenter_yaw;
       ROS_INFO("warehouse OCR: %s", result.detail.c_str());
       return false;
     }
@@ -1570,12 +1572,30 @@ class SimCollab {
       std::sort(ordered.begin(), ordered.end(), [heading](double a, double b) {
         return std::abs(wrapAngle(a - heading)) < std::abs(wrapAngle(b - heading));
       });
-      for (double yaw : ordered) {
+      bool reframed = false;
+      for (size_t i = 0; i < ordered.size(); ++i) {
+        const double yaw = ordered[i];
         if (!move_base_client_.getState().isDone()) return false;
         if (!canPlanTo(x, y, yaw)) continue;
         SurveyBlock blocked;
         if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
-          if (waitForStoppedBase() && readWarehouse(category, house)) return true;
+          if (!waitForStoppedBase()) continue;
+          double correction;
+          if (readWarehouse(category, house, correction)) return true;
+          if (!reframed && i+1 < ordered.size() && std::abs(correction) > 0.12) {
+            const Pose6 measured = poseOf(robot_);
+            if (!measured.ok) continue;
+            const double aim = wrapAngle(measured.yaw + correction);
+            // Replace the nearest untried heading, preserving the sweep budget.
+            auto next = ordered.begin() + i+1;
+            auto near = std::min_element(next, ordered.end(), [aim](double a, double b) {
+              return std::abs(wrapAngle(a-aim)) < std::abs(wrapAngle(b-aim));
+            });
+            std::iter_swap(next, near);
+            *next = aim;
+            reframed = true;
+            status("warehouse OCR: centering partial text for a fresh read at yaw " + std::to_string(aim));
+          }
         } else {
           if (blocked == SurveyBlock::Wedged) return false;
           if (blocked == SurveyBlock::TurnSpace || blocked == SurveyBlock::NoMotion) continue;

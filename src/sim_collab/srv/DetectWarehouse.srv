@@ -5,3 +5,5 @@ string text
 float32 confidence
 geometry_msgs/PoseStamped marker
 string detail
+# Optional camera steering hint (base-relative radians), never a detection.
+float32 recenter_yaw

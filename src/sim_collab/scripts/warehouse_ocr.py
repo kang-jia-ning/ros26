@@ -172,6 +172,7 @@ class WarehouseOcr:
             return DetectWarehouseResponse(detail=str(exc))
 
         seen = []
+        hint, best_score = 0.0, 0.0
         for mirror in (False, True):
             # Some scenes put the same card on the other side of a panel.
             # Undo a mirrored read's image coordinates before depth projection.
@@ -182,6 +183,21 @@ class WarehouseOcr:
                     continue
                 seen.append(text)
                 normalized = clean_text(text)
+                # A clipped single character cannot identify a warehouse. Use
+                # its image ray only to frame a subsequent, independent read.
+                if (score > best_score and len(normalized) == 1 and
+                        any(normalized in word for word in CATEGORY_WORDS[category])):
+                    h, w = depth.shape
+                    u, v = np.mean(box, axis=0)
+                    u = w - 1 - u if mirror else u
+                    focal = w / (2 * math.tan(CAMERA_HORIZONTAL_FOV / 2))
+                    ray = (0.5 * (w - 1) - u) / focal
+                    if abs(math.atan(ray)) > CAMERA_HORIZONTAL_FOV / 4 and 0 <= u < w and 0 <= v < h:
+                        z = depth[int(v), int(u)]
+                        if np.isfinite(z) and 0.10 < z < 2.5:
+                            # The optical centre sits 0.21 m ahead of the yaw axis.
+                            hint = math.atan2(ray * z, 0.21 + z)
+                            best_score = score
                 labels = {label for label, words in CATEGORY_WORDS.items()
                           if any(word in normalized for word in words)}
                 if labels != {category}:
@@ -213,7 +229,7 @@ class WarehouseOcr:
                 return result
         detail = "visible OCR: " + ", ".join(dict.fromkeys(seen)) if seen else "no reliable text"
         rospy.loginfo("Warehouse OCR %s: %s", category, detail)
-        return DetectWarehouseResponse(detail=detail)
+        return DetectWarehouseResponse(detail=detail, recenter_yaw=hint)
 
 
 if __name__ == "__main__":
