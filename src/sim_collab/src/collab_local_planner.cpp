@@ -376,7 +376,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         const double here = collision.escapeClearance(p.x, p.y, yaw);
         if (here >= -0.30 && !collision.centreLethal(p.x, p.y)) {
           double best_gain = 1e-4;
-          double best_x = 0.0, best_y = 0.0;
+          double escape_reach = 0.0, escape_bearing = 0.0;
           for (double reach : {0.065, 0.045, 0.030}) {
             for (int step = -6; step <= 6; ++step) {
               const double direction = step * M_PI / 12.0;
@@ -397,16 +397,17 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
               const double gain = collision.escapeClearance(p.x + tx, p.y + ty, yaw) - here;
               if (gain > best_gain) {
                 best_gain = gain;
-                best_x = tx;
-                best_y = ty;
+                escape_reach = reach;
+                escape_bearing = direction;
               }
             }
           }
           if (best_gain > 1e-4) {
             ROS_WARN_THROTTLE(2.0, "CollabLocalPlanner: escape step %.3f m at (%.3f, %.3f), yaw %.3f, clearance %.3f -> %.3f",
-                              std::hypot(best_x, best_y), p.x, p.y, yaw, here, here + best_gain);
-            cmd.linear.x = std::max(0.0, 0.06 * best_x / std::max(1e-6, std::hypot(best_x, best_y)));
-            cmd.linear.y = 0.06 * best_y / std::max(1e-6, std::hypot(best_x, best_y));
+                              escape_reach, p.x, p.y, yaw, here, here + best_gain);
+            // The sweep used yaw + direction in map. Twist uses direction in base_link.
+            cmd.linear.x = 0.06 * std::cos(escape_bearing);
+            cmd.linear.y = 0.06 * std::sin(escape_bearing);
             return true;
           }
         }
