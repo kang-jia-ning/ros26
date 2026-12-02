@@ -1369,50 +1369,59 @@ class SimCollab {
     // to absorb navigation error. The second pass still checks the full
     // footprint and the reserve; there is no unchecked station fallback.
     for (double buffer : {0.025, 0.0}) {
-      for (int offset : offsets) {
-        const double approach = door + offset * PI / 180.0;
-        for (double distance : {0.393, 0.414}) {
-          const auto key = std::make_pair(offset, distance);
-          if (std::find(attempted.begin(), attempted.end(), key) != attempted.end()) continue;
-          Pose6 station;
-          station.x = cube.x + distance * std::cos(approach);
-          station.y = cube.y + distance * std::sin(approach);
-          station.yaw = wrapAngle(approach + PI);
-          station.ok = true;
-          if (blocked_pose && std::hypot(station.x - blocked_pose->x, station.y - blocked_pose->y) < 0.14) {
-            continue;
+      // The two radii on one ray are only 21 mm apart: a blocked terminal
+      // turn can reject both. Spend one dispatch per feasible heading first;
+      // keep the alternate radius available if no other heading qualifies.
+      for (bool revisit_heading : {false, true}) {
+        for (int offset : offsets) {
+          const bool used_heading = std::any_of(attempted.begin(), attempted.end(),
+              [offset](const std::pair<int, double>& station) { return station.first == offset; });
+          if (used_heading != revisit_heading) continue;
+          const double approach = door + offset * PI / 180.0;
+          for (double distance : {0.393, 0.414}) {
+            const auto key = std::make_pair(offset, distance);
+            if (std::find(attempted.begin(), attempted.end(), key) != attempted.end()) continue;
+            Pose6 station;
+            station.x = cube.x + distance * std::cos(approach);
+            station.y = cube.y + distance * std::sin(approach);
+            station.yaw = wrapAngle(approach + PI);
+            station.ok = true;
+            if (blocked_pose && std::hypot(station.x - blocked_pose->x, station.y - blocked_pose->y) < 0.14) {
+              continue;
+            }
+            if (!pickupReserveClear(station, cube, buffer, &why) ||
+                !canPlanTo(station.x, station.y, station.yaw)) continue;
+            if (attempted.size() == 3) {
+              status("pick spot: tried three stations without a safe arrival");
+              return false;
+            }
+            attempted.push_back(key);
+            if (!moveBaseTo(station.x, station.y, station.yaw, "pick spot")) break;
+            if (!waitForStoppedBase()) {
+              status("pick spot: base did not settle");
+              return false;
+            }
+            if (!waitForLocalCostmap(3.0)) {
+              status("pick spot: local costmap unavailable after stopping");
+              return false;
+            }
+            Pose6 measured_cube;
+            if (!readPickupAtRest(category, measured_cube) ||
+                std::hypot(cube.x - measured_cube.x, cube.y - measured_cube.y) > 0.055) {
+              if (observation_motion_failed_) return false;
+              status("pick spot: camera could not confirm the target from this station");
+              break;
+            }
+            const Pose6 measured_base = poseOf(robot_);
+            if (pickupReserveClear(measured_base, measured_cube, 0.0, &why)) {
+              cube = measured_cube;
+              ROS_INFO("pick spot: stopped with %.3f m standoff; the TCP correction corridor is clear",
+                       std::hypot(measured_cube.x - measured_base.x, measured_cube.y - measured_base.y));
+              return true;
+            }
+            status("pick spot: rejecting the measured station before opening the gripper: " + why);
+            break;
           }
-          if (!pickupReserveClear(station, cube, buffer, &why) ||
-              !canPlanTo(station.x, station.y, station.yaw)) continue;
-          if (attempted.size() == 3) {
-            status("pick spot: tried three stations without a safe arrival");
-            return false;
-          }
-          attempted.push_back(key);
-          if (!moveBaseTo(station.x, station.y, station.yaw, "pick spot")) continue;
-          if (!waitForStoppedBase()) {
-            status("pick spot: base did not settle");
-            return false;
-          }
-          if (!waitForLocalCostmap(3.0)) {
-            status("pick spot: local costmap unavailable after stopping");
-            return false;
-          }
-          Pose6 measured_cube;
-          if (!readPickupAtRest(category, measured_cube) ||
-              std::hypot(cube.x - measured_cube.x, cube.y - measured_cube.y) > 0.055) {
-            if (observation_motion_failed_) return false;
-            status("pick spot: camera could not confirm the target from this station");
-            continue;
-          }
-          const Pose6 measured_base = poseOf(robot_);
-          if (pickupReserveClear(measured_base, measured_cube, 0.0, &why)) {
-            cube = measured_cube;
-            ROS_INFO("pick spot: stopped with %.3f m standoff; the TCP correction corridor is clear",
-                     std::hypot(measured_cube.x - measured_base.x, measured_cube.y - measured_base.y));
-            return true;
-          }
-          status("pick spot: rejecting the measured station before opening the gripper: " + why);
         }
       }
     }
