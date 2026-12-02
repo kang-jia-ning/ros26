@@ -1926,6 +1926,49 @@ class SimCollab {
     return arm_tcp_ready_;
   }
 
+  // A standoff must survive a full in-place turn, not only a straight push.
+  // clearBaseMotion sweeps the padded body as a rectangle: its diagonal corners
+  // (hypot(0.19,0.133) ahead, hypot(0.165,0.133) behind) are only examined on
+  // the body axes, while the planner judges a yaw change with the corner radius
+  // 0.232 m. A standoff 0.358 m from a cone therefore passes the rectangle and
+  // then has no admissible rotation at all (fix36-rand-20 sat at
+  // (1.351,-1.501) and reissued 25 standoffs that never moved). Requiring the
+  // corner disc rejects the pocket before the chassis drives into it.
+  bool turnClear(double x, double y, std::string* why = nullptr) {
+    const auto map = freshLocalCostmap(why);
+    if (!map) return false;
+    const auto& info = map->info;
+    const double resolution = info.resolution;
+    const double cell_margin = 0.015 + resolution / std::sqrt(2.0) + 0.045;
+    const double radius = std::hypot(0.190, 0.133) + cell_margin;
+    const int ix0 = std::floor((x - radius - info.origin.position.x) / resolution);
+    const int ix1 = std::floor((x + radius - info.origin.position.x) / resolution);
+    const int iy0 = std::floor((y - radius - info.origin.position.y) / resolution);
+    const int iy1 = std::floor((y + radius - info.origin.position.y) / resolution);
+    if (ix0 < 0 || iy0 < 0 || ix1 >= static_cast<int>(info.width) ||
+        iy1 >= static_cast<int>(info.height)) {
+      if (why) *why = "turn disc is outside the local costmap";
+      return false;
+    }
+    for (int iy = iy0; iy <= iy1; ++iy) {
+      for (int ix = ix0; ix <= ix1; ++ix) {
+        const double wx = info.origin.position.x + (ix + 0.5) * resolution;
+        const double wy = info.origin.position.y + (iy + 0.5) * resolution;
+        if (std::hypot(wx - x, wy - y) > radius) continue;
+        const int cost = map->data[iy * info.width + ix];
+        if (cost >= 0 && cost < 100) continue;
+        if (why) {
+          std::ostringstream ss;
+          ss << (cost < 0 ? "unknown" : "occupied") << " cell (" << wx << ", " << wy
+             << ") inside the " << radius << " m turn disc";
+          *why = ss.str();
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
   // Would unfolding the arm here drive the gripper into the costmap? Uses the
   // stow -> deploy TCP path, so a cone beside the eventual gripper position is
   // caught while another standoff can still be chosen.
@@ -2858,6 +2901,9 @@ class SimCollab {
       const double nudge = distance - 0.36;
       if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018) &&
           localWindowCovers(x, y)) continue;
+      // A standoff that cannot rotate is not a standoff. Reject it here instead
+      // of driving there and stalling through eight survey headings.
+      if (!turnClear(x, y) && localWindowCovers(x, y)) continue;
       const bool reached = use_staging ? approachWarehouseParking(candidate) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
       if (!reached) { standoff_failed = true; continue; }
@@ -2868,11 +2914,19 @@ class SimCollab {
       const Pose6 survey_pose = poseOf(robot_);
       if (!survey_pose.ok) return false;
       status("warehouse park spot: checking surrounding obstacles before deployment");
+      bool survey_turned = true;
       for (double offset : {PI/2, -PI/2}) {
         const bool reached = moveBaseTo(survey_pose.x, survey_pose.y,
                                         wrapAngle(yaw + offset), "warehouse park survey", 12.0);
         if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
-        if (!reached) break;
+        if (!reached) { survey_turned = false; break; }
+      }
+      if (!survey_turned) {
+        // The old code broke out of the loop and unfolded from a pose it could
+        // not rotate away from; that pose then had to be wedged out backwards.
+        status("warehouse park spot: rejecting standoff that cannot turn for the survey");
+        standoff_failed = true;
+        continue;
       }
       // A newly seen obstacle can limit the scan. Return along a checked turn
       // and assess the departure including a lateral step at this standoff.
