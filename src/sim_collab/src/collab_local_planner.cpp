@@ -533,6 +533,9 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     // reserve. Used only to recognise that a pose is already inside the
     // strict band (so an escape move may be issued) and never to approve a
     // normal route.
+    // Escape stays deliberately looser than clearance(): a pose already inside
+    // the strict band must still be able to move out, so it is measured with the
+    // half-cell pad only, never with the strict raster pad.
     // True when the chassis centre sits on a real obstacle cell. Inflation is
     // not a real obstacle: leaving it is the whole point of the escape move.
     bool centreLethal(double x, double y) const {
@@ -550,12 +553,12 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       double nearest = 0.15;
       for (const auto& point : obstacles_) {
         const double ox = point.x - x, oy = point.y - y;
-        if (std::abs(ox) > radius_ + nearest + raster_pad_ ||
-            std::abs(oy) > radius_ + nearest + raster_pad_) continue;
+        if (std::abs(ox) > radius_ + nearest + cell_pad_ ||
+            std::abs(oy) > radius_ + nearest + cell_pad_) continue;
         const double bx = c * ox + s * oy, by = -s * ox + c * oy;
         const double edge = std::max(std::max(bx - front_, rear_ - bx),
                                      std::abs(by) - half_width_);
-        nearest = std::min(nearest, edge - raster_pad_);
+        nearest = std::min(nearest, edge - cell_pad_);
         if (nearest < 0) break;
       }
       return nearest;
