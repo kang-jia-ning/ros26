@@ -67,7 +67,7 @@ double clampv(double v, double lo, double hi) {
 struct Pose6 {
   double x = 0, y = 0, z = 0;
   double yaw = 0, roll = 0, pitch = 0;
-  double speed = 0;
+  double speed = 0, planar_speed = 0;
   bool ok = false;
 };
 
@@ -296,7 +296,8 @@ class SimCollab {
     out.y = p.y;
     out.z = p.z;
     const auto& v = srv.response.twist.linear;
-    out.speed = std::hypot(std::hypot(v.x, v.y), v.z);
+    out.planar_speed = std::hypot(v.x, v.y);
+    out.speed = std::hypot(out.planar_speed, v.z);
     out.yaw = std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
     out.roll = std::atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
     out.pitch = std::asin(clampv(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0));
@@ -1638,7 +1639,9 @@ class SimCollab {
                 base.x >= -1.8 && base.x <= 0.55 && base.y >= -2.75 && base.y <= -1.30 &&
                 std::hypot(base.x-x, base.y-y) > 0.12 && here.ok &&
                 std::hypot(base.x-here.x, base.y-here.y) < 0.05 &&
-                std::abs(wrapAngle(base.yaw-here.yaw)) < 0.25 && base.speed <= 0.004 &&
+                // Gazebo reports vertical suspension/contact jitter even when XY and yaw stay still.
+                // Only this approach timer measures planar progress, not permission to move the arm.
+                std::abs(wrapAngle(base.yaw-here.yaw)) < 0.25 && base.planar_speed <= 0.004 &&
                 !traffic.isZero() && (now-traffic).toSec() <= 6.0 && freshLocalCostmap() &&
                 moving < sent && (idle_since.isZero() || moving < idle_since)) {
               if (idle_since.isZero()) idle_since = sent;
