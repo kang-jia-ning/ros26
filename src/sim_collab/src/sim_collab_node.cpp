@@ -1559,7 +1559,8 @@ class SimCollab {
       }
       return true;
     };
-    std::vector<Station> visited;
+    std::vector<Station> visited, photographed;
+    bool used_passby_read = false;
     int retries = 0;
     std::string candidate = "initial";
     bool recovery_exhausted = false;
@@ -1600,6 +1601,7 @@ class SimCollab {
           idle_since = ros::Time();
           if (!waitForStoppedBase()) continue;
           double correction;
+          if (!reached_viewpoint) photographed.push_back(station);
           if (readWarehouse(category, house, correction)) return true;
           if (!reached_viewpoint) {
             // A refusal far from the station did not expose its camera view.
@@ -1630,8 +1632,31 @@ class SimCollab {
           if (blocked == SurveyBlock::Wedged) return false;
           if (blocked == SurveyBlock::NoMotion) {
             const Pose6 base = poseOf(robot_);
-            if (!reached_viewpoint && base.ok && std::hypot(base.x-x, base.y-y) > 0.12)
-              unreached_headings.push_back(yaw);
+            if (!reached_viewpoint && base.ok && std::hypot(base.x-x, base.y-y) > 0.12) {
+              // A remote goal can stop beside an earlier survey station we never
+              // photographed. Use this refused slot for one stationary RGB-D read;
+              // do not turn, invent arrival, or put the spent slot back in the queue.
+              const auto near_unseen = [&](const Pose6& p) {
+                return std::any_of(visited.begin(), visited.end(), [&](const Station& v) {
+                  return v != station && std::hypot(p.x-v.first, p.y-v.second) <= 0.12 &&
+                         std::find(photographed.begin(), photographed.end(), v) == photographed.end();
+                });
+              };
+              bool spent = false;
+              if (!used_passby_read && near_unseen(base) && move_base_client_.getState().isDone() &&
+                  freshLocalCostmap() && graspState() == "GRASPING" && waitForStoppedBase()) {
+                const Pose6 stopped = poseOf(robot_);
+                if (validRecoveryPose(stopped) && near_unseen(stopped) &&
+                    std::hypot(stopped.x-x, stopped.y-y) > 0.12 && freshLocalCostmap() &&
+                    move_base_client_.getState().isDone() && graspState() == "GRASPING") {
+                  used_passby_read = spent = true;
+                  status("warehouse survey: stationary camera read beside a previously unreached view");
+                  double unused_hint;
+                  if (readWarehouse(category, house, unused_hint)) return true;
+                }
+              }
+              if (!spent) unreached_headings.push_back(yaw);
+            }
             const ros::Time now = ros::Time::now();
             ros::Time moving, traffic;
             { std::lock_guard<std::mutex> lock(mtx_); moving = last_moving_cmd_stamp_; traffic = last_cmd_stamp_; }
