@@ -2962,7 +2962,10 @@ class SimCollab {
                                     {PI/4, 0.40}, {-PI/4, 0.40},
                                     {PI/3, 0.40}, {-PI/3, 0.40}, {PI/2, 0.40}, {-PI/2, 0.40},
                                     {0.0, 0.36}, {PI/6, 0.36}, {-PI/6, 0.36},
-                                    {PI/4, 0.36}, {-PI/4, 0.36}, {PI/3, 0.36}, {-PI/3, 0.36}};
+                                    {PI/4, 0.36}, {-PI/4, 0.36}, {PI/3, 0.36}, {-PI/3, 0.36},
+                                    // The 60-to-90 degree gap can straddle a clear corner pocket.
+                                    // Try both midpoints at the usual standoff, after the legacy poses.
+                                    {5*PI/12, 0.48}, {-5*PI/12, 0.48}};
     // Keep the original checked tracker as a fallback for arrival headings
     // or tight approach geometries outside the staging pose search.
     // v76-21-8 (replay): the chassis ended up 0.17 m from a cone, jammed in a
