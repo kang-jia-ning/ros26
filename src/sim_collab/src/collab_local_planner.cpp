@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <limits>
+#include "checked_lateral_turn.h"
 
 namespace sim_collab {
 
@@ -408,6 +409,22 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
             // The sweep used yaw + direction in map. Twist uses direction in base_link.
             cmd.linear.x = 0.06 * std::cos(escape_bearing);
             cmd.linear.y = 0.06 * std::sin(escape_bearing);
+            return true;
+          }
+        }
+        // f60a-4: no forward-facing chord, but the existing path can be
+        // followed sideways after a longer clear turn. Only issue the turn;
+        // let the next live plan independently authorize any translation.
+        if (goal_dist > 0.14 && !candidates.empty()) {
+          const double turn = checkedLateralTurn(
+              [&](double delta) { return clear(p.x, p.y, yaw + delta); },
+              [&](double delta) {
+                const Target next = select_target(yaw + delta);
+                return next.valid() && next.distance() >= 0.10 && next.margin >= 0.008;
+              });
+          if (turn != 0.0) {
+            cmd.angular.z = std::copysign(std::min(0.48, 2.0 * std::abs(turn)), turn);
+            ROS_INFO_THROTTLE(2.0, "CollabLocalPlanner: checked turn to reopen lateral chord at (%.3f, %.3f), %.3f rad", p.x, p.y, turn);
             return true;
           }
         }

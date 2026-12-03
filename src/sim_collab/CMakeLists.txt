@@ -32,6 +32,11 @@ add_library(collab_local_planner src/collab_local_planner.cpp)
 target_link_libraries(collab_local_planner ${catkin_LIBRARIES})
 add_dependencies(collab_local_planner ${catkin_EXPORTED_TARGETS})
 
+if(CATKIN_ENABLE_TESTING)
+  add_executable(checked_lateral_turn_test test/checked_lateral_turn_test.cpp)
+  add_test(NAME sim_collab_checked_lateral_turn COMMAND checked_lateral_turn_test)
+endif()
+
 install(TARGETS collab_local_planner LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
 install(FILES local_planner_plugin.xml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
