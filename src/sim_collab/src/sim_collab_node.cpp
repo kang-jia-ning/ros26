@@ -2965,7 +2965,11 @@ class SimCollab {
                                     {PI/4, 0.36}, {-PI/4, 0.36}, {PI/3, 0.36}, {-PI/3, 0.36},
                                     // The 60-to-90 degree gap can straddle a clear corner pocket.
                                     // Try both midpoints at the usual standoff, after the legacy poses.
-                                    {5*PI/12, 0.48}, {-5*PI/12, 0.48}};
+                                    {5*PI/12, 0.48}, {-5*PI/12, 0.48},
+                                    // At the no-nudge radius, 30 deg can pinch the arm guide
+                                    // while 45 deg splits the side-view arcs. Check their
+                                    // midpoint with the same approach and deployment guards.
+                                    {5*PI/24, 0.36}, {-5*PI/24, 0.36}};
     // Keep the original checked tracker as a fallback for arrival headings
     // or tight approach geometries outside the staging pose search.
     // v76-21-8 (replay): the chassis ended up 0.17 m from a cone, jammed in a
