@@ -1562,11 +1562,34 @@ class SimCollab {
     };
     std::vector<Station> visited, photographed;
     bool used_passby_read = false;
+    bool unused_recovery_slot = false;
+    std::vector<Station> aisle_grid;
+    for (int xi = 0; xi < 7; ++xi)
+      for (int yi = 0; yi < 5; ++yi) aisle_grid.emplace_back(0.53 + 0.18 * xi, -2.62 + 0.18 * yi);
+    const auto read_after_recovery = [&]() {
+      if (used_passby_read) return false;
+      const auto eligible = [&](const Pose6& p) {
+        if (!validRecoveryPose(p) || !move_base_client_.getState().isDone() || graspState() != "GRASPING" ||
+            !std::any_of(aisle_grid.begin(), aisle_grid.end(), [&](const Station& v) {
+              return std::hypot(p.x-v.first, p.y-v.second) <= 0.12 &&
+                     std::none_of(visited.begin(), visited.end(), [&](const Station& past) {
+                       return std::hypot(v.first-past.first, v.second-past.second) < 0.28;
+                     });
+            })) return false;
+        return surveyPoseSpace(p.x, p.y, p.yaw) == SurveyTurnSpace::Clear;
+      };
+      if (!eligible(poseOf(robot_)) || !waitForStoppedBase() || !eligible(poseOf(robot_))) return false;
+      used_passby_read = true;
+      status("warehouse survey: stationary camera read at aisle grid after entrance recovery");
+      double unused_hint;
+      return readWarehouse(category, house, unused_hint);
+    };
     int retries = 0;
     std::string candidate = "initial";
     bool recovery_exhausted = false;
     const auto observe = [&](const Station& station) {
       entrance_stalled_ = false;
+      unused_recovery_slot = false;
       visited.push_back(station);
       const double x = station.first, y = station.second;
       // The outer pocket can fit a target yaw but trap the turn from the
@@ -1673,6 +1696,7 @@ class SimCollab {
               if (idle_since.isZero()) idle_since = sent;
               if ((now-idle_since).toSec() >= 15.0) {
                 entrance_stalled_ = true;
+                unused_recovery_slot = !reached_viewpoint && !unreached_headings.empty();
                 status("warehouse entrance: stopped short across survey headings for 15s; using existing recovery");
                 return false;
               }
@@ -1692,6 +1716,8 @@ class SimCollab {
       if (observe(station)) return true;
       while (entrance_stalled_ && retries < 2 && ros::ok()) {
         ++retries;
+        const bool may_read = unused_recovery_slot;
+        unused_recovery_slot = false;
         candidate = retries == 1 ? "inner-upstream" : "outer-upstream";
         std::ostringstream info;
         info << "warehouse entrance: retry " << retries << "/2 candidate " << candidate
@@ -1720,6 +1746,9 @@ class SimCollab {
         if (!strafed && !reversed) {
           status(info.str() + ": strafe and reverse both blocked; trying the alternate upstream route from here");
         }
+        // The failed observation returned without spending this camera slot. A verified
+        // recovery can end beside a fresh aisle-grid site before routing back upstream.
+        if (may_read && (strafed || reversed) && read_after_recovery()) return true;
         // Change the approach topology before resending an OCR viewpoint.
         // These are aisle waypoints, independent of item/sign/object poses.
         const std::string approach = "warehouse entrance retry " + std::to_string(retries) +
@@ -1775,18 +1804,15 @@ class SimCollab {
       if (!base.ok) break;
       double best_distance = std::numeric_limits<double>::infinity();
       Station best;
-      for (int xi = 0; xi < 7; ++xi) {
-        for (int yi = 0; yi < 5; ++yi) {
-          const double x = 0.53 + 0.18 * xi;
-          const double y = -2.62 + 0.18 * yi;
-          const double distance = std::hypot(x - base.x, y - base.y);
-          if (distance >= best_distance ||
-              std::any_of(visited.begin(), visited.end(), [&](const Station& past) {
-                return std::hypot(x - past.first, y - past.second) < 0.28;
-              }) || surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) continue;
-          best = {x, y};
-          best_distance = distance;
-        }
+      for (const Station& point : aisle_grid) {
+        const double x = point.first, y = point.second;
+        const double distance = std::hypot(x - base.x, y - base.y);
+        if (distance >= best_distance ||
+            std::any_of(visited.begin(), visited.end(), [&](const Station& past) {
+              return std::hypot(x - past.first, y - past.second) < 0.28;
+            }) || surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) continue;
+        best = point;
+        best_distance = distance;
       }
       if (!std::isfinite(best_distance)) break;
       if (observe_with_recovery(best)) return true;
