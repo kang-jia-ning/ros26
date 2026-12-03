@@ -36,6 +36,7 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <fstream>
@@ -2926,14 +2927,18 @@ class SimCollab {
     return true;
   }
 
-  bool approachWarehouseParking(const Pose6& candidate) {
+  bool parkingApproaches(const Pose6& candidate, nav_msgs::GetPlan& query) {
     if (!waitForLocalCostmap(3.0)) return false;
     const Pose6 start = poseOf(robot_);
     if (!validRecoveryPose(start)) return false;
-    nav_msgs::GetPlan query;
     query.request.start = recoveryPoseMessage(start);
     query.request.goal = recoveryPoseMessage(candidate);
-    if (!parking_approach_.call(query)) return false;
+    return parking_approach_.call(query);
+  }
+
+  bool approachWarehouseParking(const Pose6& candidate) {
+    nav_msgs::GetPlan query;
+    if (!parkingApproaches(candidate, query)) return false;
     size_t tried = 0;
     for (const auto& station : query.response.plan.poses) {
       const auto& p = station.pose.position;
@@ -2980,7 +2985,7 @@ class SimCollab {
     // 0.36 m final ring (arm reach only, nudge 0) open the pockets between
     // cones; every pose still passes clearBaseMotion, the checked approach and
     // the deployment/departure tests below before anything is placed.
-    const double approaches[][2] = {{0.0, 0.48}, {PI/6, 0.48}, {-PI/6, 0.48},
+    std::vector<std::array<double, 2>> approaches = {{0.0, 0.48}, {PI/6, 0.48}, {-PI/6, 0.48},
                                     {PI/4, 0.48}, {-PI/4, 0.48},
                                     {PI/3, 0.48}, {-PI/3, 0.48}, {PI/2, 0.48}, {-PI/2, 0.48},
                                     {0.0, 0.40}, {PI/6, 0.40}, {-PI/6, 0.40},
@@ -3002,6 +3007,32 @@ class SimCollab {
     // each until nav_warehouse failed. Retreat once when the pose already
     // intrudes, and cap the whole search so the task keeps a usable budget.
     const auto search_deadline = ros::WallTime::now() + ros::WallDuration(210.0);
+    // On the sign normal, try a directly navigable berth before an upstream
+    // detour to a wider radius. Only reorder; recheck every guard on arrival.
+    for (auto it = approaches.begin(); it != approaches.end(); ++it) {
+      if ((*it)[0] != 0.0) continue;
+      const double radius = (*it)[1], c = std::cos(house.yaw), s = std::sin(house.yaw);
+      Pose6 berth;
+      berth.yaw = house.yaw;
+      berth.x = house.area_x - radius*c;
+      berth.y = house.area_y - radius*s;
+      geometry_msgs::Point tcp;
+      tcp.x = berth.x + 0.37*c;
+      tcp.y = berth.y + 0.37*s;
+      if (!turnClear(berth.x, berth.y) ||
+          !clearBaseMotion(berth, (radius-0.36)*c, (radius-0.36)*s, &tcp, nullptr, 0.018)) continue;
+      nav_msgs::GetPlan query;
+      if (!parkingApproaches(berth, query) || query.response.plan.poses.size() != 1) continue;
+      const auto& station = query.response.plan.poses.front();
+      const auto& p = station.pose.position;
+      if (station.header.frame_id != "map" || !(std::hypot(p.x-berth.x, p.y-berth.y) < 0.001) ||
+          !canPlanTo(berth.x, berth.y, berth.yaw)) continue;
+      if (it != approaches.begin()) {
+        status("warehouse parking: prioritizing a direct sign-normal berth at radius " + std::to_string(radius));
+        std::rotate(approaches.begin(), it, it+1);
+      }
+      break;
+    }
     bool standoff_failed = false;
     for (bool use_staging : {true, false}) for (const auto& approach : approaches) {
       if (ros::WallTime::now() > search_deadline) {
