@@ -973,7 +973,9 @@ class SimCollab {
           // sequences; f61di4 lost every berth to a 5 s veto between 0.03 m
           // escape steps. Other labels keep the original 5 s window.
           const double veto_s = (label == "warehouse park spot" ||
-                                 label == "warehouse berth align") ? 10.0 : 5.0;
+                                 label == "warehouse berth align" ||
+                                 label == "warehouse exit turn" ||
+                                 label == "warehouse exit forward") ? 10.0 : 5.0;
           if (!state.isDone() && (now - last_motion_stamp).toSec() >= veto_s) {
             move_base_client_.cancelGoal();
             const bool inactive = move_base_client_.waitForResult(ros::Duration(2.0));
@@ -3099,11 +3101,21 @@ class SimCollab {
         continue;
       }
       if (!moveBaseTo(stopped.x, stopped.y, departure.yaw, "warehouse exit turn", 15.0)) {
-        if (move_base_client_.getState() != actionlib::SimpleClientGoalState::ABORTED ||
-            !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
-        rejected_yaws.push_back(departure.yaw);
-        status("warehouse exit: choosing another heading after the checked turn was interrupted");
-        continue;
+        // J7: the pocket planner stalls between escape steps and the zero-motion
+        // veto cancels the turn (f61di6). The checked in-place turn revalidates
+        // its sweep every tick, so it may finish the same departure heading.
+        Pose6 turn_target = stopped;
+        turn_target.yaw = departure.yaw;
+        if (waitForStoppedBase() && waitForLocalCostmap(3.0, ros::Time::now()) &&
+            finishWarehouseApproach(turn_target, "warehouse exit turn: checked in-place turn")) {
+          status("warehouse exit turn: reached with checked in-place turn");
+        } else {
+          if (move_base_client_.getState() != actionlib::SimpleClientGoalState::ABORTED ||
+              !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+          rejected_yaws.push_back(departure.yaw);
+          status("warehouse exit: choosing another heading after the checked turn was interrupted");
+          continue;
+        }
       }
       if (!waitForStoppedBase()) return false;
       if (!waitForLocalCostmap(3.0, ros::Time::now())) return false;
@@ -3126,7 +3138,11 @@ class SimCollab {
         continue;
       }
       if (!moveBaseTo(forward_goal.x, forward_goal.y, forward_goal.yaw,
-                      "warehouse exit forward", 18.0) || !waitForStoppedBase()) return false;
+                      "warehouse exit forward", 18.0) || !waitForStoppedBase()) {
+        // J7: same pocket-planner fallback for the already-checked corridor line.
+        if (!waitForStoppedBase() ||
+            !finishWarehouseApproach(forward_goal, "warehouse exit forward: checked dock")) return false;
+      }
       status("warehouse exit: base clear of the placement pose");
       return true;
     }
@@ -3277,6 +3293,12 @@ class SimCollab {
     nav_msgs::GetPlan query;
     if (!parkingApproaches(candidate, query)) {
       ROS_INFO("warehouse berth (%.3f, %.3f): checked approach service failed", candidate.x, candidate.y);
+      // J6: the pocket planner can fail outright (f61di5: five ABORTED goals).
+      // The checked dock revalidates every tick, so it may finish from here.
+      if (finishWarehouseApproach(candidate, "warehouse park spot: checked dock without approach service")) {
+        status("warehouse park spot: reached with checked dock without approach service");
+        return true;
+      }
       return false;
     }
     ROS_INFO("warehouse berth (%.3f, %.3f): checked approach returned %zu stations",
@@ -3296,7 +3318,6 @@ class SimCollab {
         // velocity and revalidates every step against the costmap.
         const Pose6 short_stop = poseOf(robot_);
         if (short_stop.ok &&
-            std::hypot(short_stop.x - candidate.x, short_stop.y - candidate.y) <= 0.25 &&
             waitForLocalCostmap(3.0) &&
             finishWarehouseApproach(candidate, "warehouse park spot: checked dock after move_base abort")) {
           status("warehouse park spot: reached with checked dock after move_base abort");
@@ -3320,6 +3341,12 @@ class SimCollab {
         status("warehouse park spot: reached with checked forward approach");
         return true;
       }
+    }
+    // J6: stations exhausted or unplannable inside a cone pocket; the checked
+    // dock from the current pose is still a fully revalidated alternative.
+    if (finishWarehouseApproach(candidate, "warehouse park spot: checked dock after approach stations failed")) {
+      status("warehouse park spot: reached with checked dock from current pose");
+      return true;
     }
     status("warehouse park spot: no checked approach reached this standoff");
     return false;
