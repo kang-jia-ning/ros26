@@ -35,6 +35,8 @@ add_dependencies(collab_local_planner ${catkin_EXPORTED_TARGETS})
 if(CATKIN_ENABLE_TESTING)
   add_executable(checked_lateral_turn_test test/checked_lateral_turn_test.cpp)
   add_test(NAME sim_collab_checked_lateral_turn COMMAND checked_lateral_turn_test)
+  add_executable(parking_turn_clearance_test test/parking_turn_clearance_test.cpp)
+  add_test(NAME sim_collab_parking_turn_clearance COMMAND parking_turn_clearance_test)
 endif()
 
 install(TARGETS collab_local_planner LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})

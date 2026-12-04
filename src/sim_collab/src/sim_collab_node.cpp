@@ -3319,6 +3319,13 @@ class SimCollab {
   }
 
   bool approachWarehouseParking(const Pose6& candidate) {
+    // J11: try the cheap checked dock first. Planner legs inside cone pockets
+    // burn the 210 s standoff budget on 10 s zero-motion vetoes (f61di12/13);
+    // the dock either arrives aligned in a few seconds or refuses in ~0.1 s.
+    if (finishWarehouseApproach(candidate, "warehouse park spot: checked dock first")) {
+      status("warehouse park spot: reached with checked dock first");
+      return true;
+    }
     nav_msgs::GetPlan query;
     if (!parkingApproaches(candidate, query)) {
       ROS_INFO("warehouse berth (%.3f, %.3f): checked approach service failed", candidate.x, candidate.y);
@@ -3377,6 +3384,17 @@ class SimCollab {
       status("warehouse park spot: reached with checked dock from current pose");
       return true;
     }
+    // J10: a wedged current pose refuses every berth line after the in-place
+    // turn (f61di12). Back out once per task with the checked escape, then dock.
+    if (!berth_reposition_tried_) {
+      berth_reposition_tried_ = true;
+      const Pose6 jam = poseOf(robot_);
+      if (jam.ok && checkedRepositionForTurn(jam, "warehouse berth reposition", nullptr, 32) &&
+          finishWarehouseApproach(candidate, "warehouse park spot: checked dock after berth reposition")) {
+        status("warehouse park spot: reached with checked dock after berth reposition");
+        return true;
+      }
+    }
     status("warehouse park spot: no checked approach reached this standoff");
     return false;
   }
@@ -3407,6 +3425,7 @@ class SimCollab {
     // Do not enter a berth that cannot turn unless the whole placement area
     // has first been surveyed from a separately verified turn-safe pose.
     bool parking_area_surveyed = false;
+    berth_reposition_tried_ = false;
     bool turn_safe_berth_exists = false;
     for (const auto& approach : approaches) {
       const double yaw = wrapAngle(house.yaw + approach[0]);
@@ -3424,6 +3443,58 @@ class SimCollab {
     // pocket, and 25 standoffs were reissued from that pose with 5 s aborts
     // each until nav_warehouse failed. Retreat once when the pose already
     // intrudes, and cap the whole search so the task keeps a usable budget.
+    // J12: the survey proves turn clearance at its origin, not berth lines.
+    // f61di12-14 burned the 210 s budget from a staging pose whose every
+    // berth line crosses cone_14. Back out with the checked escape until at
+    // least one candidate offers a checked turn + line from here.
+    for (int staging_try = 0; staging_try < 3; ++staging_try) {
+      const Pose6 here = poseOf(robot_);
+      if (!here.ok) break;
+      bool any_line = false;
+      for (const auto& approach : approaches) {
+        const double yaw = wrapAngle(house.yaw + approach[0]);
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        const double x = house.area_x - approach[1] * c;
+        const double y = house.area_y - approach[1] * s;
+        // Same guards as the candidate loop: a line-clear berth that the
+        // deployment/departure guards reject is not a usable staging proof.
+        Pose6 berth;
+        berth.ok = true;
+        berth.x = x;
+        berth.y = y;
+        berth.yaw = yaw;
+        geometry_msgs::Point ext_tcp;
+        ext_tcp.x = x + 0.37 * c;
+        ext_tcp.y = y + 0.37 * s;
+        std::string nudge_reason;
+        const bool nudge_clear = clearBaseMotion(berth, (approach[1] - 0.36) * c,
+                                               (approach[1] - 0.36) * s,
+                                               &ext_tcp, &nudge_reason, 0.018);
+        const bool covered = localWindowCovers(x, y);
+        if (!nudge_clear && covered) continue;
+        if (!turnClear(x, y) && covered) {
+          if (!parking_area_surveyed) continue;
+          if (armDeploymentBlocked(berth)) continue;
+          Pose6 predicted_drop = berth;
+          predicted_drop.x += house.area_x - ext_tcp.x;
+          predicted_drop.y += house.area_y - ext_tcp.y;
+          WarehouseDeparture dep;
+          if (!findWarehouseDeparture(predicted_drop, house, dep)) continue;
+        }
+        Pose6 turned = here;
+        turned.yaw = yaw;
+        if (checkForwardSegment(here, turned, false) &&
+            checkForwardSegment(turned, berth, true)) { any_line = true; break; }
+      }
+      if (any_line) break;
+      status("warehouse berth staging: no guarded berth line from this pose; directed checked escape upstream-left");
+      geometry_msgs::Point staging_goal;
+      staging_goal.x = house.area_x - 0.55;
+      staging_goal.y = house.area_y + 0.85;
+      staging_goal.z = 0.0;
+      if (!checkedRepositionForTurn(here, "warehouse berth staging", &staging_goal, 32)) break;
+      if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) break;
+    }
     const auto search_deadline = ros::WallTime::now() + ros::WallDuration(210.0);
     // On the sign normal, try a directly navigable berth before an upstream
     // detour to a wider radius. Only reorder; recheck every guard on arrival.
@@ -4218,6 +4289,7 @@ class SimCollab {
   ros::Time last_cmd_stamp_;
   ros::Time last_moving_cmd_stamp_;
   bool entrance_stalled_ = false;
+  bool berth_reposition_tried_ = false;
   int pickup_recoveries_ = 0;
   bool forward_escape_started_=false;
   sensor_msgs::LaserScan::ConstPtr scan_;
