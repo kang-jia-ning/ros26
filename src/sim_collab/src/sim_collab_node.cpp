@@ -739,7 +739,8 @@ class SimCollab {
   // Find a nearby pose that permits a fully checked turn with the load.
   // At the entrance, also require progress toward the requested aisle view.
   bool checkedRepositionForTurn(const Pose6& start, const std::string& label,
-                                const geometry_msgs::Point* view_goal = nullptr) {
+                                const geometry_msgs::Point* view_goal = nullptr,
+                                int max_ring = 16) {
     if (!validRecoveryPose(start) || graspState() != "GRASPING" ||
         !move_base_client_.getState().isDone() || !waitForStoppedBase() ||
         !waitForLocalCostmap(3.0)) return false;
@@ -768,7 +769,7 @@ class SimCollab {
     bool found = false;
     // Search nearest checked pose first, then rank entrance moves in the same
     // ring by progress so the robot stays on its way toward the aisle view.
-    for (int ring = 4; ring <= 16 && !found; ++ring) {
+    for (int ring = 4; ring <= max_ring && !found; ++ring) {
       const double distance = ring * 0.025;
       std::vector<std::pair<double, Pose6>> candidates;
       for (int bearing = 0; bearing < 24; ++bearing) {
@@ -975,7 +976,9 @@ class SimCollab {
           const double veto_s = (label == "warehouse park spot" ||
                                  label == "warehouse berth align" ||
                                  label == "warehouse exit turn" ||
-                                 label == "warehouse exit forward") ? 10.0 : 5.0;
+                                 label == "warehouse exit forward" ||
+                                 label == "warehouse OCR viewpoint" ||
+                                 label.rfind("warehouse entrance", 0) == 0) ? 10.0 : 5.0;
           if (!state.isDone() && (now - last_motion_stamp).toSec() >= veto_s) {
             move_base_client_.cancelGoal();
             const bool inactive = move_base_client_.waitForResult(ros::Duration(2.0));
@@ -1763,7 +1766,33 @@ class SimCollab {
         if (!canPlanTo(x, y, yaw)) continue;
         SurveyBlock blocked;
         const ros::Time sent = ros::Time::now();
-        if (moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked)) {
+        bool view_reached = moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked);
+        if (!view_reached) {
+          // J8: the pocket planner can be wholly dead at a viewpoint (f61di8:
+          // even the 10 s veto fires). The checked dock revalidates every tick
+          // and arrives at the requested heading, so the read branch still runs.
+          Pose6 view_target;
+          view_target.ok = true;
+          view_target.x = x;
+          view_target.y = y;
+          view_target.yaw = yaw;
+          view_reached = waitForStoppedBase() &&
+              finishWarehouseApproach(view_target, "warehouse OCR viewpoint: checked dock");
+          if (view_reached) {
+            status("warehouse OCR viewpoint: reached with checked dock");
+          } else {
+            // J8c: a wedged current pose refuses the dock's in-place turn;
+            // reopen turn clearance with the same checked escape the survey
+            // uses, then dock once more.
+            const Pose6 jam = poseOf(robot_);
+            if (jam.ok && checkedRepositionForTurn(jam, "warehouse OCR viewpoint reposition", nullptr, 32) &&
+                finishWarehouseApproach(view_target, "warehouse OCR viewpoint: checked dock after reposition")) {
+              view_reached = true;
+              status("warehouse OCR viewpoint: reached with checked dock after reposition");
+            }
+          }
+        }
+        if (view_reached) {
           idle_since = ros::Time();
           if (!waitForStoppedBase()) continue;
           double correction;
