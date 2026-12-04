@@ -20,6 +20,7 @@
 #include <nav_msgs/GetPlan.h>
 #include <nav_msgs/OccupancyGrid.h>
 #include <sim_collab/DetectWarehouse.h>
+#include "parking_turn_clearance.h"
 #include <gazebo_msgs/GetLinkState.h>
 #include <gazebo_msgs/GetModelState.h>
 #include <gazebo_msgs/ModelState.h>
@@ -735,6 +736,123 @@ class SimCollab {
   /// 返回 false 表示没到（后续应终止任务而不是退化成穿墙的内置导航）。
   /// 到点后 yaw 可能仍差 <0.30 rad（nav 配置的容差），
   /// 取货由 TCP 闭环对位吸收，泊库由 rotateTo 尽力对齐。
+  // Find a nearby pose that permits a fully checked turn with the load.
+  // At the entrance, also require progress toward the requested aisle view.
+  bool checkedRepositionForTurn(const Pose6& start, const std::string& label,
+                                const geometry_msgs::Point* view_goal = nullptr) {
+    if (!validRecoveryPose(start) || graspState() != "GRASPING" ||
+        !move_base_client_.getState().isDone() || !waitForStoppedBase() ||
+        !waitForLocalCostmap(3.0)) return false;
+    geometry_msgs::Point tcp;
+    if (!linkPose(robot_ + "::tcp_link", tcp)) return false;
+    const auto tcpTurnClear = [&](const Pose6& base, const geometry_msgs::Point& base_tcp) {
+      const double offset_x = base_tcp.x - base.x, offset_y = base_tcp.y - base.y;
+      for (int step = 1; step <= 72; ++step) {
+        const double heading = base.yaw + 2.0 * PI * step / 72.0;
+        const double delta = heading - base.yaw;
+        Pose6 rotated = base;
+        rotated.yaw = heading;
+        geometry_msgs::Point rotated_tcp = base_tcp;
+        rotated_tcp.x = base.x + std::cos(delta) * offset_x - std::sin(delta) * offset_y;
+        rotated_tcp.y = base.y + std::sin(delta) * offset_x + std::cos(delta) * offset_y;
+        if (!clearBaseMotion(rotated, 0.0, 0.0, &rotated_tcp)) return false;
+      }
+      return true;
+    };
+    const double goal_dx = view_goal ? view_goal->x - start.x : 0.0;
+    const double goal_dy = view_goal ? view_goal->y - start.y : 0.0;
+    const double goal_distance = std::hypot(goal_dx, goal_dy);
+    if (view_goal && goal_distance < 0.10) return false;
+
+    Pose6 destination;
+    bool found = false;
+    // Search nearest checked pose first, then rank entrance moves in the same
+    // ring by progress so the robot stays on its way toward the aisle view.
+    for (int ring = 4; ring <= 16 && !found; ++ring) {
+      const double distance = ring * 0.025;
+      std::vector<std::pair<double, Pose6>> candidates;
+      for (int bearing = 0; bearing < 24; ++bearing) {
+        const double angle = start.yaw + bearing * PI / 12.0;
+        const double dx = distance * std::cos(angle);
+        const double dy = distance * std::sin(angle);
+        const double progress = view_goal ? (dx * goal_dx + dy * goal_dy) / goal_distance : 0.0;
+        if ((view_goal && progress < 0.025) ||
+            !clearBaseMotion(start, dx, dy, &tcp)) continue;
+        Pose6 candidate = start;
+        candidate.x += dx;
+        candidate.y += dy;
+        if (!turnClear(candidate.x, candidate.y)) continue;
+        candidates.emplace_back(progress, candidate);
+      }
+      if (view_goal) {
+        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
+          return a.first > b.first;
+        });
+      }
+      for (const auto& candidate : candidates) {
+        const Pose6& pose = candidate.second;
+        geometry_msgs::Point candidate_tcp = tcp;
+        candidate_tcp.x += pose.x - start.x;
+        candidate_tcp.y += pose.y - start.y;
+        // turnClear proves the chassis' full swept disc. Check the carried TCP
+        // along the same turn as well, at finer angular steps than the local
+        // map's collision padding.
+        if (tcpTurnClear(pose, candidate_tcp)) {
+          destination = pose;
+          found = true;
+          break;
+        }
+      }
+    }
+    if (!found) {
+      status(label + (view_goal ? ": no forward-progressing, fully checked turn-clear recovery pose nearby"
+                                : ": no fully checked turn-clear survey pose nearby"));
+      return false;
+    }
+
+    const double total = std::hypot(destination.x - start.x, destination.y - start.y);
+    status(label + ": moving " + std::to_string(total) +
+           "m along a checked local escape to reopen turn clearance");
+    const auto deadline = ros::WallTime::now() + ros::WallDuration(15.0);
+    ros::WallRate rate(10.0);
+    while (ros::ok() && ros::WallTime::now() < deadline) {
+      const Pose6 base = poseOf(robot_);
+      geometry_msgs::Point current_tcp;
+      if (!validRecoveryPose(base) || graspState() != "GRASPING" ||
+          !linkPose(robot_ + "::tcp_link", current_tcp) ||
+          std::abs(wrapAngle(base.yaw - start.yaw)) > 0.08) break;
+      const double ex = destination.x - base.x, ey = destination.y - base.y;
+      if (std::hypot(ex, ey) < 0.006) {
+        if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+        const Pose6 stopped = poseOf(robot_);
+        geometry_msgs::Point stopped_tcp;
+        if (!validRecoveryPose(stopped) ||
+            std::hypot(stopped.x - destination.x, stopped.y - destination.y) > 0.015 ||
+            !turnClear(stopped.x, stopped.y) ||
+            !linkPose(robot_ + "::tcp_link", stopped_tcp) ||
+            !tcpTurnClear(stopped, stopped_tcp)) return false;
+        status(label + ": checked escape reached a turn-clear pose");
+        return true;
+      }
+      std::string reason;
+      if (!clearBaseMotion(base, ex, ey, &current_tcp, &reason)) {
+        stopBase();
+        status(label + ": checked escape stopped by " + reason);
+        return false;
+      }
+      geometry_msgs::Twist command;
+      const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+      command.linear.x = clampv(1.4 * (c * ex + s * ey), -0.10, 0.10);
+      command.linear.y = clampv(1.4 * (-s * ex + c * ey), -0.10, 0.10);
+      command.angular.z = clampv(-1.6 * wrapAngle(base.yaw - start.yaw), -0.25, 0.25);
+      cmd_pub_.publish(command);
+      rate.sleep();
+    }
+    stopBase();
+    status(label + ": checked escape ended before reaching its turn-clear pose");
+    return false;
+  }
+
   bool moveBaseTo(double tx, double ty, double yaw, const std::string& label,
                   double timeout = 180.0, bool watch_entrance = false,
                   SurveyCheck survey_check = SurveyCheck::None,
@@ -851,7 +969,12 @@ class SimCollab {
           }
           const bool commanded = !last_moving.isZero() && last_moving > last_motion_stamp;
           if (commanded) last_motion_stamp = last_moving;
-          if (!state.isDone() && (now - last_motion_stamp).toSec() >= 5.0) {
+          // J5: berth approach must let the planner finish escape/turn
+          // sequences; f61di4 lost every berth to a 5 s veto between 0.03 m
+          // escape steps. Other labels keep the original 5 s window.
+          const double veto_s = (label == "warehouse park spot" ||
+                                 label == "warehouse berth align") ? 10.0 : 5.0;
+          if (!state.isDone() && (now - last_motion_stamp).toSec() >= veto_s) {
             move_base_client_.cancelGoal();
             const bool inactive = move_base_client_.waitForResult(ros::Duration(2.0));
             stopBase();
@@ -868,7 +991,8 @@ class SimCollab {
               }
             }
             if (survey_block) *survey_block = SurveyBlock::NoMotion;
-            status(label + ": no motion for 5s; the planner will not execute this request");
+            status(label + ": no motion for " + std::to_string((int)veto_s) +
+                   "s; the planner will not execute this request");
             // A chassis that walked into a cone pocket cannot be rescued by
             // another goal: while its own footprint sits inside the inflated
             // band the local planner rejects every trajectory, whatever the
@@ -884,12 +1008,17 @@ class SimCollab {
                 if (pin.valid && pin.worst > 0.0) {
                   if (reverseWarehouseEntrance(0, "wedged pose", label + ": wedge escape")) {
                     status(label + ": backed out of the wedge; next pose starts clear");
-                    // This station is a trap, not a heading problem: the same
-                    // pose was already refused once, and retrying its other
-                    // headings walks straight back into the pocket (fix19-5
-                    // spent 300 s in that loop). Tell the caller to abandon
-                    // the whole viewpoint and move on to the next grid point.
+                    // This station is a trap, not a heading problem. Leave it,
+                    // but first use the already verified turn-clear local
+                    // escape so the next OCR viewpoint does not route straight
+                    // back through the same narrow entrance pocket.
                     if (survey_block) *survey_block = SurveyBlock::Wedged;
+                    if (watch_entrance && survey_block) {
+                      geometry_msgs::Point view_goal;
+                      view_goal.x = tx;
+                      view_goal.y = ty;
+                      checkedRepositionForTurn(poseOf(robot_), label + ": wedge recovery", &view_goal);
+                    }
                   }
                 }
               }
@@ -1551,9 +1680,13 @@ class SimCollab {
           status("warehouse entrance: inner corridor blocked after reaching the junction");
           return false;
         }
-        if (!canPlanTo(point.first, point.second, yaw) ||
-            !moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true,
-                        SurveyCheck::None, nullptr, true)) {
+        const bool reached = canPlanTo(point.first, point.second, yaw) &&
+            moveBaseTo(point.first, point.second, yaw, waypoint, 60.0, true,
+                       SurveyCheck::None, nullptr, true);
+        if (!reached) {
+          Pose6 target;
+          target.x = point.first; target.y = point.second; target.yaw = yaw;
+          if (tryWarehouseDetour(target, waypoint + " checked detour")) continue;
           status(waypoint + ": failed");
           return false;
         }
@@ -1587,7 +1720,14 @@ class SimCollab {
     int retries = 0;
     std::string candidate = "initial";
     bool recovery_exhausted = false;
-    const auto observe = [&](const Station& station) {
+    Station alternate_grid;
+    bool alternate_pending = false;
+    const auto unvisited_grid = [&](const Station& point) {
+      return std::none_of(visited.begin(), visited.end(), [&](const Station& past) {
+        return std::hypot(point.first-past.first, point.second-past.second) < 0.28;
+      });
+    };
+    const auto observe = [&](const Station& station, bool can_reselect = false) {
       entrance_stalled_ = false;
       unused_recovery_slot = false;
       visited.push_back(station);
@@ -1638,22 +1778,55 @@ class SimCollab {
                      std::to_string(unreached_headings.size()) + " headings never observed in transit");
             }
           }
-          if (!reframed && i+1 < ordered.size() && std::abs(correction) > 0.12) {
+          if (!reframed && std::abs(correction) > 0.12) {
             const Pose6 measured = poseOf(robot_);
             if (!measured.ok) continue;
             const double aim = wrapAngle(measured.yaw + correction);
-            // Replace the nearest untried heading, preserving the sweep budget.
-            auto next = ordered.begin() + i+1;
-            auto near = std::min_element(next, ordered.end(), [aim](double a, double b) {
-              return std::abs(wrapAngle(a-aim)) < std::abs(wrapAngle(b-aim));
-            });
-            std::iter_swap(next, near);
-            *next = aim;
+            // Spend one untried slot on the measured correction. A clipped
+            // reading in the final slot still gets its one checked reframe.
+            auto next = ordered.begin() + i + 1;
+            if (next == ordered.end()) {
+              ordered.push_back(aim);
+            } else {
+              const auto nearest = std::min_element(next, ordered.end(), [aim](double a, double b) {
+                return std::abs(wrapAngle(a - aim)) < std::abs(wrapAngle(b - aim));
+              });
+              std::iter_swap(next, nearest);
+              *next = aim;
+            }
             reframed = true;
             status("warehouse OCR: centering partial text for a fresh read at yaw " + std::to_string(aim));
           }
         } else {
           if (blocked == SurveyBlock::Wedged) return false;
+          // Grid sites were selected for turn room. If new scans disqualify one
+          // while still in transit, use the next budgeted site rather than
+          // repeatedly approaching the obstructed location at different yaws.
+          if (can_reselect && !reached_viewpoint && move_base_client_.getState().isDone() &&
+              (blocked == SurveyBlock::TargetPose || blocked == SurveyBlock::NoMotion) &&
+              surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) {
+            const Pose6 base = poseOf(robot_);
+            if (validRecoveryPose(base) && std::hypot(base.x-x, base.y-y) > 0.12) {
+              std::vector<Station> options;
+              for (const Station& p : aisle_grid)
+                if (unvisited_grid(p) && surveyTurnClear(p.first, p.second)) options.push_back(p);
+              const auto distance = [&](const Station& p) { return std::hypot(p.first-base.x, p.second-base.y); };
+              std::stable_sort(options.begin(), options.end(), [&](const Station& a, const Station& b) {
+                return distance(a) < distance(b);
+              });
+              for (const Station& p : options) {
+                if (!canPlanTo(p.first, p.second, base.yaw)) continue;
+                alternate_grid = p;
+                alternate_pending = true;
+                entrance_stalled_ = false;
+                std::ostringstream msg;
+                msg << "warehouse survey: grid turn room lost at (" << x << ", " << y
+                    << "); redirecting next grid attempt to (" << p.first << ", " << p.second << ")";
+                status(msg.str());
+                return false;
+              }
+            }
+          }
           if (blocked == SurveyBlock::NoMotion) {
             const Pose6 base = poseOf(robot_);
             if (!reached_viewpoint && base.ok && std::hypot(base.x-x, base.y-y) > 0.12) {
@@ -1712,8 +1885,9 @@ class SimCollab {
       }
       return false;
     };
-    const auto observe_with_recovery = [&](Station station) {
-      if (observe(station)) return true;
+    Pose6 previous_stall;  // Local to this order, populated after a failed upstream route.
+    const auto observe_with_recovery = [&](Station station, bool can_reselect = false) {
+      if (observe(station, can_reselect)) return true;
       while (entrance_stalled_ && retries < 2 && ros::ok()) {
         ++retries;
         const bool may_read = unused_recovery_slot;
@@ -1728,10 +1902,13 @@ class SimCollab {
         // v76-21-19: both local escapes were refused at the aisle mouth and the
         // search ended without ever trying the alternate upstream set, which is
         // itself a checked move_base plan from the current pose. Keep going.
-        const bool strafed = strafeWarehouseEntrance(retries, candidate);
+        Pose6 strafe_origin;
+        double checked_retreat = 0.0;
+        const bool strafed = strafeWarehouseEntrance(retries, candidate, &strafe_origin,
+                                                      &previous_stall, &checked_retreat);
         bool reversed = false;
         if (!strafed) {
-          reversed = reverseWarehouseEntrance(retries, candidate);
+          reversed = reverseWarehouseEntrance(retries, candidate, "", checked_retreat);
           if (reversed) {
             // v76-21-12: a cone 0.37 m behind the door blocked the checked
             // turn, and the strafe sweep (which includes the folded TCP about
@@ -1756,6 +1933,8 @@ class SimCollab {
         if (navigate_upstream(retries == 1 ? inner_upstream : outer_upstream, approach)) {
           station = retries == 1 ? inner_view : outer_view;
           if (observe(station)) return true;
+        } else if (retries == 1 && strafed) {
+          previous_stall = strafe_origin;
         }
         if (!entrance_stalled_) break;
       }
@@ -1804,18 +1983,23 @@ class SimCollab {
       if (!base.ok) break;
       double best_distance = std::numeric_limits<double>::infinity();
       Station best;
+      if (alternate_pending) {
+        alternate_pending = false;
+        if (unvisited_grid(alternate_grid) && surveyTurnClear(alternate_grid.first, alternate_grid.second)) {
+          best = alternate_grid;
+          best_distance = 0.0;
+        }
+      }
       for (const Station& point : aisle_grid) {
         const double x = point.first, y = point.second;
         const double distance = std::hypot(x - base.x, y - base.y);
-        if (distance >= best_distance ||
-            std::any_of(visited.begin(), visited.end(), [&](const Station& past) {
-              return std::hypot(x - past.first, y - past.second) < 0.28;
-            }) || surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) continue;
+        if (distance >= best_distance || !unvisited_grid(point) ||
+            surveyTurnSpace(x, y) == SurveyTurnSpace::Blocked) continue;
         best = point;
         best_distance = distance;
       }
       if (!std::isfinite(best_distance)) break;
-      if (observe_with_recovery(best)) return true;
+      if (observe_with_recovery(best, attempt + 1 < 3)) return true;
       // An exhausted recovery describes the rescue budget, not this pose: the
       // next grid pose is a different, turn-clear geometry and still gets a
       // cheap observe(). Bounded by the attempt counter above.
@@ -1873,7 +2057,9 @@ class SimCollab {
       std::lock_guard<std::mutex> guard(mtx_);
       walls = walls_;
     }
-    if (!walls || walls->header.frame_id != "map" || walls->info.resolution <= 0 ||
+    if (!walls || walls->header.frame_id != "map" ||
+        !std::isfinite(walls->info.resolution) || walls->info.resolution <= 0 ||
+        walls->info.width == 0 || walls->info.height == 0 ||
         walls->data.size() != static_cast<size_t>(walls->info.width) * walls->info.height) {
       return SurveyTurnSpace::Unobserved;
     }
@@ -2095,34 +2281,67 @@ class SimCollab {
     if (!map) return false;
     const auto& info = map->info;
     const double resolution = info.resolution;
-    const double cell_margin = 0.015 + resolution / std::sqrt(2.0) + 0.045;
-    const double radius = std::hypot(0.190, 0.133) + cell_margin;
-    const int ix0 = std::floor((x - radius - info.origin.position.x) / resolution);
-    const int ix1 = std::floor((x + radius - info.origin.position.x) / resolution);
-    const int iy0 = std::floor((y - radius - info.origin.position.y) / resolution);
-    const int iy1 = std::floor((y + radius - info.origin.position.y) / resolution);
+    const double ox = info.origin.position.x, oy = info.origin.position.y;
+    const double cell_pad = 0.5 * resolution;
+    const double raster_pad = 0.015 + resolution / std::sqrt(2.0) + 0.045;
+    const double maximum_reserve = raster_pad + 0.045;
+    const double radius = std::hypot(0.190 + maximum_reserve, 0.133 + maximum_reserve);
+    const int ix0 = std::floor((x - radius - ox) / resolution);
+    const int ix1 = std::floor((x + radius - ox) / resolution);
+    const int iy0 = std::floor((y - radius - oy) / resolution);
+    const int iy1 = std::floor((y + radius - oy) / resolution);
     if (ix0 < 0 || iy0 < 0 || ix1 >= static_cast<int>(info.width) ||
         iy1 >= static_cast<int>(info.height)) {
-      if (why) *why = "turn disc is outside the local costmap";
+      if (why) *why = "turn sweep is outside the local costmap";
       return false;
     }
+    const int centre_x = std::floor((x - ox) / resolution);
+    const int centre_y = std::floor((y - oy) / resolution);
+    if (map->data[centre_y * info.width + centre_x] >= 99) {
+      if (why) *why = "turn centre is in an inflated/occupied costmap cell";
+      return false;
+    }
+    nav_msgs::OccupancyGrid::ConstPtr walls;
+    {
+      std::lock_guard<std::mutex> guard(mtx_);
+      walls = walls_;
+    }
+    if (!walls || walls->header.frame_id != "map" || walls->info.resolution <= 0 ||
+        walls->data.size() != static_cast<size_t>(walls->info.width) * walls->info.height) {
+      if (why) *why = "static collision map unavailable for turn sweep";
+      return false;
+    }
+    const auto& fixed = walls->info;
+    const int match = std::ceil(0.075 / fixed.resolution);
+    std::vector<sim_collab::TurnClearanceObstacle> obstacles;
     for (int iy = iy0; iy <= iy1; ++iy) {
       for (int ix = ix0; ix <= ix1; ++ix) {
-        const double wx = info.origin.position.x + (ix + 0.5) * resolution;
-        const double wy = info.origin.position.y + (iy + 0.5) * resolution;
-        if (std::hypot(wx - x, wy - y) > radius) continue;
         const int cost = map->data[iy * info.width + ix];
         if (cost >= 0 && cost < 100) continue;
-        if (why) {
-          std::ostringstream ss;
-          ss << (cost < 0 ? "unknown" : "occupied") << " cell (" << wx << ", " << wy
-             << ") inside the " << radius << " m turn disc";
-          *why = ss.str();
+        const double wx = ox + (ix + 0.5) * resolution;
+        const double wy = oy + (iy + 0.5) * resolution;
+        if (std::hypot(wx - x, wy - y) > radius) continue;
+        const int wall_x = std::floor((wx - fixed.origin.position.x) / fixed.resolution);
+        const int wall_y = std::floor((wy - fixed.origin.position.y) / fixed.resolution);
+        bool wall = false;
+        for (int sy = wall_y - match; sy <= wall_y + match && !wall; ++sy) {
+          for (int sx = wall_x - match; sx <= wall_x + match && !wall; ++sx) {
+            wall = sx >= 0 && sy >= 0 && sx < static_cast<int>(fixed.width) &&
+                   sy < static_cast<int>(fixed.height) && walls->data[sy * fixed.width + sx] >= 100;
+          }
         }
-        return false;
+        obstacles.push_back({wx, wy, wall ? cell_pad : raster_pad, wall ? 0.0 : 0.045});
       }
     }
-    return true;
+    double clearance = 0.15;
+    // Match local_costmap: the configured rectangle [0.19,-0.165]..[0.19,0.165] is
+    // padded by the default 0.01 m, so its checked front edge is 0.200 m.
+    const bool clear = sim_collab::checkedFullTurn(
+        x, y, 0.0, 0.025, 0.200, -0.175, 0.143, obstacles, &clearance);
+    if (!clear && why) {
+      *why = "turn sweep lacks local-planner clearance: " + std::to_string(clearance);
+    }
+    return clear;
   }
 
   // Would unfolding the arm here drive the gripper into the costmap? Uses the
@@ -2464,7 +2683,8 @@ class SimCollab {
 
   // 位移一段纯横移，保持车头朝向不变。麦轮可以横移，因此这是窄通道里
   // 最省空间的一步：不转动车身就不需要额外的转动净空。
-  bool strafeWarehouseEntrance(int attempt, const std::string& candidate) {
+  bool strafeWarehouseEntrance(int attempt, const std::string& candidate, Pose6* origin = nullptr,
+                               const Pose6* previous_stall = nullptr, double* checked_retreat = nullptr) {
     move_base_client_.cancelAllGoals();
     if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
         !move_base_client_.getState().isDone()) { stopBase(); return false; }
@@ -2494,6 +2714,26 @@ class SimCollab {
         }
       }
       if (found) break;
+    }
+    if (found && previous_stall && previous_stall->ok && checked_retreat &&
+        std::abs(wrapAngle(start.yaw - previous_stall->yaw)) < 0.25) {
+      // Match the existing station-arrival radius and stalled-heading tolerance.
+      // Only switch a strict strafe when it re-enters the same failed neighbourhood
+      // and a straight, fully swept retreat actually leaves that neighbourhood.
+      const auto distance_to_stall = [&](double mx, double my) {
+        return std::hypot(start.x + mx - previous_stall->x, start.y + my - previous_stall->y);
+      };
+      const double before = distance_to_stall(0, 0);
+      if (before > 0.12 && distance_to_stall(dx, dy) <= 0.12) {
+        for (double dist : {0.40, 0.28, 0.18, 0.12, 0.08}) {
+          const double rx = -dist * std::cos(start.yaw), ry = -dist * std::sin(start.yaw);
+          if (distance_to_stall(rx, ry) <= before || !clearBaseMotion(start, rx, ry, &tcp)) continue;
+          *checked_retreat = dist;
+          status(label + ": strafe returns to previous stall; selecting checked straight retreat " +
+                 std::to_string(dist) + "m");
+          return false;
+        }
+      }
     }
     if (!found) {
       // Every strict sweep was refused. If the chassis is already inside the
@@ -2545,6 +2785,7 @@ class SimCollab {
       if (std::hypot(ex, ey) < 0.006) {
         if (!waitForStoppedBase()) return false;
         const Pose6 end = poseOf(robot_);
+        if (end.ok && origin) *origin = start;
         status(label + ": strafe complete measured " +
                std::to_string(std::hypot(end.x - start.x, end.y - start.y)) + "m");
         return end.ok;
@@ -2580,7 +2821,7 @@ class SimCollab {
   }
 
   bool reverseWarehouseEntrance(int attempt, const std::string& candidate,
-                                const std::string& where = "") {
+                                const std::string& where = "", double checked_retreat = 0.0) {
     move_base_client_.cancelAllGoals();
     if (!move_base_client_.waitForResult(ros::Duration(2.0)) ||
         !move_base_client_.getState().isDone()) { stopBase(); return false; }
@@ -2596,7 +2837,14 @@ class SimCollab {
     bool reverse_escape = false;
     double reverse_from = 0.0;
     double reverse_worst_limit = 0.0;
-    if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+    if (checked_retreat > 0.0) {
+      dx = -checked_retreat * std::cos(start.yaw);
+      dy = -checked_retreat * std::sin(start.yaw);
+      if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+        status(label + ": checked straight retreat no longer clear: " + reason);
+        return false;
+      }
+    } else if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
       // The full 0.4 m corridor is blocked, but a shorter retreat often is
       // not, and a 0.1 m shift is enough for the standoff search to clear its
       // next sweep. fix20-5 carried a cube in a pocket between the aisle wall
@@ -2612,6 +2860,7 @@ class SimCollab {
       }
     }
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason)) {
+      if (checked_retreat > 0.0) return false;
       // Same envelope mismatch as in the strafe fallback: the tracker accepted
       // this standoff, so a pure retreat that strictly reduces the intrusion
       // is still the safest available move.
@@ -2639,6 +2888,7 @@ class SimCollab {
       }
     }
     if (!clearBaseMotion(start, dx, dy, &tcp, &reason) && !reverse_escape) {
+      if (checked_retreat > 0.0) return false;
       status(label + ": original reverse heading blocked by " + reason);
       bool prepared=false;
       // Choose a new heading only if both the full turn and the subsequent
@@ -2676,7 +2926,7 @@ class SimCollab {
         return false;
       }
     }
-    status(label + ": reversing 0.4m with full base/TCP sweep checks");
+    status(label + ": reversing " + std::to_string(std::hypot(dx, dy)) + "m with full base/TCP sweep checks");
     const auto deadline = ros::Time::now() + ros::Duration(15.0);
     ros::WallRate rate(10.0);
     while (ros::ok() && ros::Time::now() < deadline) {
@@ -2890,11 +3140,14 @@ class SimCollab {
     const auto deadline = ros::WallTime::now() + ros::WallDuration(40.0);
     ros::WallRate tick(20.0);
     Pose6 previous = poseOf(robot_);
+    std::string cause = "deadline or shutdown";
     while (ros::ok() && ros::WallTime::now() < deadline) {
       const Pose6 base = poseOf(robot_);
-      if (!validRecoveryPose(previous) || !validRecoveryPose(base) || !freshLocalCostmap() ||
-          graspState() != "GRASPING" || std::hypot(base.x - previous.x, base.y - previous.y) > 0.025 ||
-          std::abs(wrapAngle(base.yaw - previous.yaw)) > 0.08) break;
+      if (!validRecoveryPose(previous) || !validRecoveryPose(base)) { cause = "invalid base pose"; break; }
+      if (!freshLocalCostmap(&cause)) break;
+      if (graspState() != "GRASPING") { cause = "grasp no longer confirmed"; break; }
+      if (std::hypot(base.x - previous.x, base.y - previous.y) > 0.025 ||
+          std::abs(wrapAngle(base.yaw - previous.yaw)) > 0.08) { cause = "pose jump"; break; }
       previous = base;
       const double dx = target.x - base.x, dy = target.y - base.y;
       const double distance = std::hypot(dx, dy);
@@ -2903,15 +3156,16 @@ class SimCollab {
       turn.yaw = target.yaw;
       geometry_msgs::Twist cmd;
       if (std::abs(angle) > 0.012) {
-        if (!checkForwardSegment(base, turn, false) ||
-            (distance > 0.008 && !checkForwardSegment(turn, target, true))) break;
+        if (!checkForwardSegment(base, turn, false)) { cause = "turn check refused"; break; }
+        if (distance > 0.008 && !checkForwardSegment(turn, target, true)) { cause = "post-turn line check refused"; break; }
         cmd.angular.z = clampv(1.5 * angle, -0.40, 0.40);
       } else if (distance <= 0.008) {
         return waitForStoppedBase();
       } else {
         const double c = std::cos(base.yaw), s = std::sin(base.yaw);
         const double vx = c * dx + s * dy, vy = -s * dx + c * dy;
-        if (vx < 0 || !checkForwardSegment(base, target, false)) break;
+        if (vx < 0) { cause = "line would require reversing"; break; }
+        if (!checkForwardSegment(base, target, false)) { cause = "line check refused"; break; }
         const double gain = std::min(1.85, 0.19 / distance);
         // The entire remaining line was checked. Even a command held for
         // PoseDrive's 0.5 s timeout stays within that line.
@@ -2922,34 +3176,91 @@ class SimCollab {
       tick.sleep();
     }
     stopBase();
-    status(std::string(label) + ": checked approach interrupted by pose, load, obstacles or deadline");
+    status(std::string(label) + ": checked approach interrupted: " + cause);
     return false;
   }
 
-  bool tryParkingStationDetour(const Pose6& station) {
-    // Check while still at the observation side of the squeeze; waiting for
-    // an abort can leave neither a turn nor a forward detour from that pose.
-    // Only command the base once the preceding action is confirmed terminal.
-    const auto nav_state = move_base_client_.getState();
-    if ((nav_state != actionlib::SimpleClientGoalState::SUCCEEDED &&
-         nav_state != actionlib::SimpleClientGoalState::ABORTED) ||
-        !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+  enum class ParkingSweep { Complete, ClearanceLost, Interrupted };
+
+  ParkingSweep sweepWarehouseParkingArea(const Pose6& origin) {
+    const auto check_pose = [&](const Pose6& pose) {
+      if (!validRecoveryPose(pose) || graspState() != "GRASPING" ||
+          std::hypot(pose.x - origin.x, pose.y - origin.y) > 0.015 ||
+          !freshLocalCostmap()) return ParkingSweep::Interrupted;
+      std::string reason;
+      if (!turnClear(pose.x, pose.y, &reason)) {
+        status("warehouse parking survey: turn clearance lost: " + reason);
+        return ParkingSweep::ClearanceLost;
+      }
+      return ParkingSweep::Complete;
+    };
+    status("warehouse parking survey: rotating through eight checked headings at the OCR staging pose");
+    for (int step = 1; step <= 8; ++step) {
+      const auto before = check_pose(poseOf(robot_));
+      if (before != ParkingSweep::Complete) return before;
+      Pose6 target = origin;
+      target.yaw = wrapAngle(origin.yaw + step * PI / 4.0);
+      const bool reached = finishWarehouseApproach(target, "warehouse parking area survey");
+      if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) {
+        return ParkingSweep::Interrupted;
+      }
+      const Pose6 stopped = poseOf(robot_);
+      const auto after = check_pose(stopped);
+      if (after != ParkingSweep::Complete) return after;
+      if (!reached || std::abs(wrapAngle(stopped.yaw - target.yaw)) > 0.08) {
+        return ParkingSweep::Interrupted;
+      }
+    }
+    status("warehouse parking survey: complete 360-degree sweep verified");
+    return ParkingSweep::Complete;
+  }
+
+  // After a newly observed obstacle blocks the full sweep, restart all eight
+  // headings at a different pose. Only a complete survey at one pose counts.
+  bool surveyWarehouseParkingArea() {
+    constexpr int max_repositions = 2;
+    for (int repositions = 0; repositions <= max_repositions; ++repositions) {
+      if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
+      const Pose6 origin = poseOf(robot_);
+      if (!validRecoveryPose(origin) || graspState() != "GRASPING") return false;
+      const auto result = sweepWarehouseParkingArea(origin);
+      if (result == ParkingSweep::Complete) return true;
+      if (result == ParkingSweep::Interrupted) {
+        status("warehouse parking survey: interrupted before a complete sweep");
+        return false;
+      }
+      if (repositions == max_repositions) break;
+      const Pose6 stopped = poseOf(robot_);
+      if (!checkedRepositionForTurn(stopped, "warehouse parking survey reposition")) return false;
+    }
+    status("warehouse parking survey: exhausted checked reposition attempts");
+    return false;
+  }
+
+  bool tryWarehouseDetour(const Pose6& station, const std::string& label) {
+    // A global plan can exist while its first local chord has no checked
+    // control. If a fresh local map has a complete checked detour, execute its
+    // individually revalidated forward segments; never relax clearance.
+    // Accept any terminal action state, including PREEMPTED after a supervised
+    // no-motion cancellation, but never compete with a live move_base goal.
+    if (!move_base_client_.getState().isDone() || !waitForStoppedBase() ||
+        !waitForLocalCostmap(3.0, ros::Time::now())) return false;
     const Pose6 start = poseOf(robot_);
     if (!validRecoveryPose(start) || graspState() != "GRASPING") return false;
     nav_msgs::GetPlan query;
     query.request.start = recoveryPoseMessage(start);
     query.request.goal = recoveryPoseMessage(station);
     if (!parking_detour_.call(query) || query.response.plan.poses.size() != 3) return false;
-    status("warehouse parking detour: executing checked forward route to approach station");
+    status(label + ": executing collision-checked local detour");
     for (const auto& waypoint : query.response.plan.poses) {
       if (waypoint.header.frame_id != "map") return false;
       Pose6 target;
       target.x = waypoint.pose.position.x;
       target.y = waypoint.pose.position.y;
       target.yaw = tf2::getYaw(waypoint.pose.orientation);
-      if (!finishWarehouseApproach(target, "warehouse parking detour")) return false;
+      if (!finishWarehouseApproach(target, label.c_str())) return false;
     }
-    status("warehouse parking detour: reached approach station");
+    status(label + ": reached detour target");
     return true;
   }
 
@@ -2964,13 +3275,20 @@ class SimCollab {
 
   bool approachWarehouseParking(const Pose6& candidate) {
     nav_msgs::GetPlan query;
-    if (!parkingApproaches(candidate, query)) return false;
+    if (!parkingApproaches(candidate, query)) {
+      ROS_INFO("warehouse berth (%.3f, %.3f): checked approach service failed", candidate.x, candidate.y);
+      return false;
+    }
+    ROS_INFO("warehouse berth (%.3f, %.3f): checked approach returned %zu stations",
+             candidate.x, candidate.y, query.response.plan.poses.size());
     size_t tried = 0;
     for (const auto& station : query.response.plan.poses) {
       const auto& p = station.pose.position;
       if (std::hypot(p.x - candidate.x, p.y - candidate.y) < 0.001) {
-        if (canPlanTo(p.x, p.y, candidate.yaw) &&
-            moveBaseTo(p.x, p.y, candidate.yaw, "warehouse park spot", 75.0)) return true;
+        const bool direct_plan = canPlanTo(p.x, p.y, candidate.yaw);
+        ROS_INFO("warehouse berth (%.3f, %.3f): final station direct plan=%s",
+                 candidate.x, candidate.y, direct_plan ? "yes" : "no");
+        if (direct_plan && moveBaseTo(p.x, p.y, candidate.yaw, "warehouse park spot", 75.0)) return true;
         // v76-21-8 (replay): move_base stopped 0.13 m short of this candidate
         // with a 1.2 rad heading error and aborted, although the remaining
         // motion is a short checked turn then a short checked line. The same
@@ -2986,12 +3304,16 @@ class SimCollab {
         }
         return false;
       }
-      if (!canPlanTo(p.x, p.y, candidate.yaw)) continue;
+      if (!canPlanTo(p.x, p.y, candidate.yaw)) {
+        ROS_INFO("warehouse berth (%.3f, %.3f): station (%.3f, %.3f) has no local plan",
+                 candidate.x, candidate.y, p.x, p.y);
+        continue;
+      }
       if (++tried > 2) break;
       Pose6 approach = candidate;
       approach.x = p.x;
       approach.y = p.y;
-      const bool reached = (tried == 1 && tryParkingStationDetour(approach)) ||
+      const bool reached = (tried == 1 && tryWarehouseDetour(approach, "warehouse parking detour")) ||
           (canPlanTo(p.x, p.y, candidate.yaw) &&
            moveBaseTo(p.x, p.y, candidate.yaw, "warehouse parking approach station", 45.0));
       if (reached && finishWarehouseApproach(candidate)) {
@@ -3026,6 +3348,20 @@ class SimCollab {
                                     // while 45 deg splits the side-view arcs. Check their
                                     // midpoint with the same approach and deployment guards.
                                     {5*PI/24, 0.36}, {-5*PI/24, 0.36}};
+    // Do not enter a berth that cannot turn unless the whole placement area
+    // has first been surveyed from a separately verified turn-safe pose.
+    bool parking_area_surveyed = false;
+    bool turn_safe_berth_exists = false;
+    for (const auto& approach : approaches) {
+      const double yaw = wrapAngle(house.yaw + approach[0]);
+      const double x = house.area_x - approach[1] * std::cos(yaw);
+      const double y = house.area_y - approach[1] * std::sin(yaw);
+      if (localWindowCovers(x, y) && turnClear(x, y)) {
+        turn_safe_berth_exists = true;
+        break;
+      }
+    }
+    if (!turn_safe_berth_exists) parking_area_surveyed = surveyWarehouseParkingArea();
     // Keep the original checked tracker as a fallback for arrival headings
     // or tight approach geometries outside the staging pose search.
     // v76-21-8 (replay): the chassis ended up 0.17 m from a cone, jammed in a
@@ -3084,7 +3420,11 @@ class SimCollab {
       const double distance = approach[1];
       const double x = house.area_x - distance * c;
       const double y = house.area_y - distance * s;
+      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw)) continue;
       Pose6 candidate;
+      // This is a valid projected berth, not a measured arrival. Its arm and
+      // departure still need the same map checks as the measured pose later.
+      candidate.ok = true;
       candidate.x = x;
       candidate.y = y;
       candidate.yaw = yaw;
@@ -3092,14 +3432,50 @@ class SimCollab {
       extended_tcp.x = x + 0.37 * c;
       extended_tcp.y = y + 0.37 * s;
       const double nudge = distance - 0.36;
-      if (!clearBaseMotion(candidate, nudge * c, nudge * s, &extended_tcp, nullptr, 0.018) &&
-          localWindowCovers(x, y)) continue;
+      std::string nudge_reason;
+      const bool nudge_clear = clearBaseMotion(candidate, nudge * c, nudge * s,
+                                                &extended_tcp, &nudge_reason, 0.018);
+      const bool berth_covered = localWindowCovers(x, y);
+      if (!nudge_clear && berth_covered) {
+        ROS_INFO("warehouse berth r=%.2f angle=%.1f: pre-nudge rejected: %s",
+                 distance, approach[0] * 180.0 / PI, nudge_reason.c_str());
+        continue;
+      }
       // A standoff that cannot rotate is not a standoff. Reject it here instead
       // of driving there and stalling through eight survey headings.
-      if (!turnClear(x, y) && localWindowCovers(x, y)) continue;
+      const bool dock_turn_clear = turnClear(x, y);
+      if (!dock_turn_clear && berth_covered) {
+        if (!parking_area_surveyed) {
+          ROS_INFO("warehouse berth r=%.2f angle=%.1f: no turn and area survey missing",
+                   distance, approach[0] * 180.0 / PI);
+          continue;
+        }
+        if (armDeploymentBlocked(candidate)) {
+          ROS_INFO("warehouse berth r=%.2f angle=%.1f: arm sweep rejected",
+                   distance, approach[0] * 180.0 / PI);
+          continue;
+        }
+        Pose6 predicted_drop = candidate;
+        predicted_drop.x += house.area_x - extended_tcp.x;
+        predicted_drop.y += house.area_y - extended_tcp.y;
+        WarehouseDeparture checked_departure;
+        if (!findWarehouseDeparture(predicted_drop, house, checked_departure)) {
+          ROS_INFO("warehouse berth r=%.2f angle=%.1f: predicted placement has no checked departure",
+                   distance, approach[0] * 180.0 / PI);
+          continue;
+        }
+      }
+      ROS_INFO("warehouse berth r=%.2f angle=%.1f: prechecks pass, staged=%s turn=%s covered=%s",
+               distance, approach[0] * 180.0 / PI, use_staging ? "yes" : "no",
+               dock_turn_clear ? "yes" : "no", berth_covered ? "yes" : "no");
       const bool reached = use_staging ? approachWarehouseParking(candidate) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
-      if (!reached) { standoff_failed = true; continue; }
+      if (!reached) {
+        ROS_INFO("warehouse berth r=%.2f angle=%.1f: checked arrival failed, staged=%s",
+                 distance, approach[0] * 180.0 / PI, use_staging ? "yes" : "no");
+        standoff_failed = true;
+        continue;
+      }
       if (!waitForStoppedBase() || !waitForLocalCostmap(3.0)) return false;
       // The front lidar can miss a cone behind the eventual placement pose.
       // Observe the surroundings while still at the wider parking standoff,
@@ -3107,30 +3483,65 @@ class SimCollab {
       const Pose6 survey_pose = poseOf(robot_);
       if (!survey_pose.ok) return false;
       status("warehouse park spot: checking surrounding obstacles before deployment");
-      bool survey_turned = true;
-      for (double offset : {PI/2, -PI/2}) {
-        const bool reached = moveBaseTo(survey_pose.x, survey_pose.y,
-                                        wrapAngle(yaw + offset), "warehouse park survey", 12.0);
-        if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
-        if (!reached) { survey_turned = false; break; }
-      }
-      if (!survey_turned) {
-        // The old code broke out of the loop and unfolded from a pose it could
-        // not rotate away from; that pose then had to be wedged out backwards.
-        status("warehouse park spot: rejecting standoff that cannot turn for the survey");
+      const bool dock_survey_turn_clear = turnClear(survey_pose.x, survey_pose.y);
+      if (dock_survey_turn_clear) {
+        bool survey_turned = true;
+        for (double offset : {PI/2, -PI/2}) {
+          const bool reached = moveBaseTo(survey_pose.x, survey_pose.y,
+                                          wrapAngle(yaw + offset), "warehouse park survey", 12.0);
+          if (!waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+          if (!reached) { survey_turned = false; break; }
+        }
+        if (!survey_turned) {
+          status("warehouse park spot: rejecting standoff that cannot turn for the survey");
+          standoff_failed = true;
+          continue;
+        }
+        // A newly seen obstacle can limit the scan. Return along a checked turn
+        // and assess the departure including a lateral step at this standoff.
+        if (!moveBaseTo(survey_pose.x, survey_pose.y, yaw, "warehouse park survey return", 15.0) ||
+            !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) {
+          status("warehouse park spot: rejecting standoff without a safe survey return");
+          continue;
+        }
+      } else if (!parking_area_surveyed ||
+                 !localWindowCovers(survey_pose.x, survey_pose.y)) {
+        status("warehouse park spot: rejecting standoff without a safe local survey");
         standoff_failed = true;
         continue;
-      }
-      // A newly seen obstacle can limit the scan. Return along a checked turn
-      // and assess the departure including a lateral step at this standoff.
-      if (!moveBaseTo(survey_pose.x, survey_pose.y, yaw, "warehouse park survey return", 15.0) ||
-          !waitForStoppedBase() || !waitForLocalCostmap(3.0, ros::Time::now())) {
-        status("warehouse park spot: rejecting standoff without a safe survey return");
-        continue;
+      } else {
+        status("warehouse park spot: using the verified pre-entry 360-degree area survey; no dock turn");
       }
 
-      const Pose6 parked = poseOf(robot_);
+      Pose6 parked = poseOf(robot_);
       if (!parked.ok) return false;
+      // J5: arrival must include heading. f61di4 reached the only reachable
+      // berth ~100 deg off yaw and lost it to a legal deployment rejection.
+      // Align once under the original turn check, or reject the berth early.
+      if (std::abs(wrapAngle(parked.yaw - yaw)) > 0.15) {
+        std::ostringstream yaw_ss;
+        yaw_ss << "warehouse park spot: rejecting misaligned standoff: measured yaw "
+               << parked.yaw << " vs berth yaw " << yaw << "; ";
+        std::string align_why;
+        if (!turnClear(parked.x, parked.y, &align_why)) {
+          status(yaw_ss.str() + align_why);
+          standoff_failed = true;
+          continue;
+        }
+        if (!moveBaseTo(parked.x, parked.y, yaw, "warehouse berth align", 15.0) ||
+            !waitForStoppedBase()) {
+          status("warehouse park spot: rejecting standoff after failed heading align");
+          standoff_failed = true;
+          continue;
+        }
+        parked = poseOf(robot_);
+        if (!parked.ok || std::abs(wrapAngle(parked.yaw - yaw)) > 0.15) {
+          status("warehouse park spot: rejecting standoff still misaligned after align");
+          standoff_failed = true;
+          continue;
+        }
+        status("warehouse park spot: heading aligned at measured standoff");
+      }
       // Recheck from the actual position and heading. The yaw tolerance can
       // add lateral TCP correction that the nominal straight sweep misses.
       const double pc = std::cos(parked.yaw), ps = std::sin(parked.yaw);
