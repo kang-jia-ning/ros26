@@ -912,6 +912,14 @@ class SimCollab {
     entrance_stalled_ = false;
     const bool watch_pickup = !watch_entrance &&
         (label == "pickup survey viewpoint" || label == "pickup camera sweep" || label == "pick spot");
+    const auto at_transit_position = [&](const Pose6& pose) {
+      return transit_waypoint && pose.ok && std::hypot(pose.x-tx, pose.y-ty) < 0.022;
+    };
+    const auto confirm_transit_position = [&]() {
+      if (!at_transit_position(poseOf(robot_))) return false;
+      status(label + ": transit XY reached and stopped; next leg uses measured heading");
+      return true;
+    };
     {
       // Every goal now runs under this supervised loop, not only the pickup
       // and entrance labels: v76-21-12 sat 3 cm from a pick spot with the
@@ -990,13 +998,9 @@ class SimCollab {
             // Only aisle transit points have no observation or manipulation
             // at their requested heading. Do not retreat from an attained XY
             // just because the final in-place turn cannot be executed.
-            if (transit_waypoint && base.ok && std::hypot(base.x-tx, base.y-ty) < 0.022) {
+            if (at_transit_position(base)) {
               if (!inactive || !waitForStoppedBase()) return false;
-              const Pose6 stopped = poseOf(robot_);
-              if (stopped.ok && std::hypot(stopped.x-tx, stopped.y-ty) < 0.022) {
-                status(label + ": transit XY reached and stopped; next leg uses measured heading");
-                return true;
-              }
+              if (confirm_transit_position()) return true;
             }
             if (survey_block) *survey_block = SurveyBlock::NoMotion;
             status(label + ": no motion for " + std::to_string((int)veto_s) +
@@ -1139,6 +1143,11 @@ class SimCollab {
       }
     }
     if (!done || move_base_client_.getState() != actionlib::SimpleClientGoalState::SUCCEEDED) {
+      if (done && transit_waypoint) {
+        stopBase();
+        if (at_transit_position(poseOf(robot_)) && waitForStoppedBase() &&
+            confirm_transit_position()) return true;
+      }
       std::ostringstream ss2;
       ss2 << label << ": move_base " << move_base_client_.getState().toString();
       if (!done) ss2 << " (deadline reached)";
@@ -1728,12 +1737,40 @@ class SimCollab {
     int retries = 0;
     std::string candidate = "initial";
     bool recovery_exhausted = false;
+    bool crossed_north_lane = false;
     Station alternate_grid;
     bool alternate_pending = false;
     const auto unvisited_grid = [&](const Station& point) {
       return std::none_of(visited.begin(), visited.end(), [&](const Station& past) {
         return std::hypot(point.first-past.first, point.second-past.second) < 0.28;
       });
+    };
+    const auto cross_north_lane = [&]() {
+      const Pose6 stopped = poseOf(robot_);
+      const double east = outer_upstream.back().first;
+      if (crossed_north_lane || !validRecoveryPose(stopped) ||
+          stopped.x >= east || stopped.y > inner_view.second) return false;
+      // The ordinary approach from the south can return to the same pocket.
+      // Check an eastbound lane north of the inner viewing station first.
+      for (const double offset : {0.30, 0.25, 0.35}) {
+        Pose6 entry = stopped;
+        entry.x = inner_upstream.front().first;
+        entry.y = inner_view.second + offset;
+        entry.yaw = 0.0;
+        Pose6 middle = entry;
+        middle.x = (entry.x + east) / 2.0;
+        Pose6 end = middle;
+        end.x = east;
+        nav_msgs::GetPlan entry_plan;
+        if (!checkForwardSegment(entry, middle, true) || !checkForwardSegment(middle, end, true) ||
+            !planWarehouseDetour(stopped, entry, true, entry_plan)) continue;
+        crossed_north_lane = true;
+        status("warehouse entrance: using a checked northern lane to reach the aisle");
+        return tryWarehouseDetour(entry, "warehouse northern lane entry", true) &&
+            finishWarehouseApproach(middle, "warehouse northern lane first transit") &&
+            finishWarehouseApproach(end, "warehouse northern lane last transit");
+      }
+      return false;
     };
     const auto observe = [&](const Station& station, bool can_reselect = false) {
       entrance_stalled_ = false;
@@ -1788,10 +1825,14 @@ class SimCollab {
             // reopen turn clearance with the same checked escape the survey
             // uses, then dock once more.
             const Pose6 jam = poseOf(robot_);
-            if (jam.ok && checkedRepositionForTurn(jam, "warehouse OCR viewpoint reposition", nullptr, 32) &&
-                finishWarehouseApproach(view_target, "warehouse OCR viewpoint: checked dock after reposition")) {
-              view_reached = true;
-              status("warehouse OCR viewpoint: reached with checked dock after reposition");
+            if (jam.ok && checkedRepositionForTurn(jam, "warehouse OCR viewpoint reposition", nullptr, 32)) {
+              if (finishWarehouseApproach(view_target, "warehouse OCR viewpoint: checked dock after reposition")) {
+                view_reached = true;
+                status("warehouse OCR viewpoint: reached with checked dock after reposition");
+              } else if (cross_north_lane()) {
+                idle_since = ros::Time();
+                view_reached = moveBaseTo(x, y, yaw, "warehouse OCR viewpoint", 45.0, true, check, &blocked);
+              }
             }
           }
         }
