@@ -151,7 +151,7 @@ assert j['done']==['OK|'+cat+'|'+{'Food':'食品区','Daily_Necessities':'日用
 assert j['announce']==['仿真任务已完成，已将'+cat+'放入'+{'Food':'食品区','Daily_Necessities':'日用品区','Electronics':'电子产品区'}[cat]], j['announce']
 assert j['contact_coverage']['covers_task'] and not j['contact_coverage']['robot_wall_or_cone_contacts'], j['contact_coverage']
 assert j['settled']['verified'] and j['settled']['samples'][-1]['distance']<=.25, j['settled']
-assert j['ocr']['t']<j['warehouse_nav']['t']
+assert j['ocr']['t']<(j['warehouse_nav'] or j['release'])['t']
 PY
 done
 

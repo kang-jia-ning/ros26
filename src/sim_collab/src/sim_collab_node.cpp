@@ -814,7 +814,10 @@ class SimCollab {
     const double total = std::hypot(destination.x - start.x, destination.y - start.y);
     status(label + ": moving " + std::to_string(total) +
            "m along a checked local escape to reopen turn clearance");
-    const auto deadline = ros::WallTime::now() + ros::WallDuration(15.0);
+    // The 0.10 m/s controller needs more wall time for longer escapes when
+    // Gazebo runs at a quarter of real time. Keep time for the final approach.
+    const double wall_budget = std::max(15.0, 8.0 + total / 0.025);
+    const auto deadline = ros::WallTime::now() + ros::WallDuration(wall_budget);
     ros::WallRate rate(10.0);
     while (ros::ok() && ros::WallTime::now() < deadline) {
       const Pose6 base = poseOf(robot_);
@@ -3282,7 +3285,8 @@ class SimCollab {
     return false;
   }
 
-  bool tryWarehouseDetour(const Pose6& station, const std::string& label) {
+  bool tryWarehouseDetour(const Pose6& station, const std::string& label,
+                          bool accept_straight_transit = false) {
     // A global plan can exist while its first local chord has no checked
     // control. If a fresh local map has a complete checked detour, execute its
     // individually revalidated forward segments; never relax clearance.
@@ -3295,6 +3299,7 @@ class SimCollab {
     nav_msgs::GetPlan query;
     query.request.start = recoveryPoseMessage(start);
     query.request.goal = recoveryPoseMessage(station);
+    query.request.tolerance = accept_straight_transit ? 1.0 : 0.0;
     if (!parking_detour_.call(query) || query.response.plan.poses.size() != 3) return false;
     status(label + ": executing collision-checked local detour");
     for (const auto& waypoint : query.response.plan.poses) {
@@ -3318,12 +3323,18 @@ class SimCollab {
     return parking_approach_.call(query);
   }
 
-  bool approachWarehouseParking(const Pose6& candidate) {
+  bool approachWarehouseParking(const Pose6& candidate, bool surveyed_berth_without_turn) {
     // J11: try the cheap checked dock first. Planner legs inside cone pockets
     // burn the 210 s standoff budget on 10 s zero-motion vetoes (f61di12/13);
     // the dock either arrives aligned in a few seconds or refuses in ~0.1 s.
     if (finishWarehouseApproach(candidate, "warehouse park spot: checked dock first")) {
       status("warehouse park spot: reached with checked dock first");
+      return true;
+    }
+    // The approach service requires dock-side survey arcs, even when a full
+    // pre-entry survey has already covered the bay. In that case, also ask
+    // the checked local planner to route to the aligned berth itself.
+    if (surveyed_berth_without_turn && tryWarehouseDetour(candidate, "warehouse berth detour", true)) {
       return true;
     }
     nav_msgs::GetPlan query;
@@ -3390,7 +3401,9 @@ class SimCollab {
       berth_reposition_tried_ = true;
       const Pose6 jam = poseOf(robot_);
       if (jam.ok && checkedRepositionForTurn(jam, "warehouse berth reposition", nullptr, 32) &&
-          finishWarehouseApproach(candidate, "warehouse park spot: checked dock after berth reposition")) {
+          (finishWarehouseApproach(candidate, "warehouse park spot: checked dock after berth reposition") ||
+           (surveyed_berth_without_turn &&
+            tryWarehouseDetour(candidate, "warehouse berth detour after reposition", true)))) {
         status("warehouse park spot: reached with checked dock after berth reposition");
         return true;
       }
@@ -3595,7 +3608,8 @@ class SimCollab {
       ROS_INFO("warehouse berth r=%.2f angle=%.1f: prechecks pass, staged=%s turn=%s covered=%s",
                distance, approach[0] * 180.0 / PI, use_staging ? "yes" : "no",
                dock_turn_clear ? "yes" : "no", berth_covered ? "yes" : "no");
-      const bool reached = use_staging ? approachWarehouseParking(candidate) :
+      const bool reached = use_staging ? approachWarehouseParking(
+          candidate, parking_area_surveyed && berth_covered && !dock_turn_clear) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
       if (!reached) {
         ROS_INFO("warehouse berth r=%.2f angle=%.1f: checked arrival failed, staged=%s",
@@ -3988,6 +4002,32 @@ class SimCollab {
   }
 
   // ---------------- main flow ----------------
+  bool choosePlacementGuideTarget(const Pose6& base, const geometry_msgs::Point& tcp,
+                                  const Warehouse& house, geometry_msgs::Point& target) {
+    // Leave 10 mm within the existing 50 mm measured alignment tolerance.
+    constexpr double target_offset = 0.040;
+    const double c = std::cos(base.yaw), s = std::sin(base.yaw);
+    double shortest = std::numeric_limits<double>::infinity();
+    for (int i = 0; i < 16; ++i) {
+      const double angle = base.yaw + i * PI / 8.0;
+      const double x = house.area_x + target_offset * std::cos(angle);
+      const double y = house.area_y + target_offset * std::sin(angle);
+      const double dx = x - tcp.x, dy = y - tcp.y;
+      const double distance = std::hypot(dx, dy);
+      if (distance >= shortest || c * dx + s * dy < 0.0 ||
+          !clearBaseMotion(base, dx, dy, &tcp)) continue;
+      Pose6 predicted_drop = base;
+      predicted_drop.x += dx;
+      predicted_drop.y += dy;
+      WarehouseDeparture departure;
+      if (!findWarehouseDeparture(predicted_drop, house, departure)) continue;
+      target.x = x;
+      target.y = y;
+      shortest = distance;
+    }
+    return std::isfinite(shortest);
+  }
+
   void run(std::string category) {
     pickup_recoveries_ = 0;
     try {
@@ -4170,6 +4210,10 @@ class SimCollab {
         ros::Rate gr2(10.0);
         const ros::Time deadline = ros::Time::now() + ros::Duration(18.0);
         bool aligned = false;
+        bool redirected = false;
+        geometry_msgs::Point guide_target;
+        guide_target.x = house.area_x;
+        guide_target.y = house.area_y;
         while (ros::ok() && ros::Time::now() < deadline) {
           Pose6 b = poseOf(robot_);
           geometry_msgs::Point tp;
@@ -4177,24 +4221,37 @@ class SimCollab {
             gr2.sleep();
             continue;
           }
-          double ex = house.area_x - tp.x;
-          double ey = house.area_y - tp.y;
-          double err = std::hypot(ex, ey);
-          if (err < 0.05) {
+          if (std::hypot(house.area_x - tp.x, house.area_y - tp.y) < 0.05) {
             aligned = true;
             break;
           }
-          double vmax = err > 0.15 ? 0.08 : 0.03;
-          double c = std::cos(b.yaw), s = std::sin(b.yaw);
+          const double ex = guide_target.x - tp.x, ey = guide_target.y - tp.y;
+          const double vmax = std::hypot(ex, ey) > 0.15 ? 0.08 : 0.03;
+          const double c = std::cos(b.yaw), s = std::sin(b.yaw);
+          const double forward = c * ex + s * ey, lateral = -s * ex + c * ey;
+          // Follow the checked straight line to the alternate aim even when a
+          // velocity component saturates. Keep the original centre servo.
+          const double gain = redirected ? std::min(0.8, vmax / std::hypot(ex, ey)) : 0.8;
           geometry_msgs::Twist tw;
-          tw.linear.x = clampv(0.8 * (c * ex + s * ey), 0.0, vmax);
-          tw.linear.y = clampv(0.8 * (-s * ex + c * ey), -vmax, vmax);
+          tw.linear.x = clampv(gain * forward, 0.0, vmax);
+          tw.linear.y = clampv(gain * lateral, -vmax, vmax);
           const double sx = 0.50 * (c * tw.linear.x - s * tw.linear.y);
           const double sy = 0.50 * (s * tw.linear.x + c * tw.linear.y);
           std::string reason;
           if (!clearBaseMotion(b, sx, sy, &tp, &reason)) {
             stopBase();
             if (!freshLocalCostmap() && waitForLocalCostmap(2.0)) continue;
+            if (!redirected && waitForStoppedBase() && waitForLocalCostmap(3.0, ros::Time::now())) {
+              const Pose6 stopped = poseOf(robot_);
+              geometry_msgs::Point measured_tcp;
+              if (validRecoveryPose(stopped) && graspState() == "GRASPING" &&
+                  linkPose(robot_ + "::tcp_link", measured_tcp) &&
+                  choosePlacementGuideTarget(stopped, measured_tcp, house, guide_target)) {
+                redirected = true;
+                status("TCP guiding: using a checked aim within the slot alignment tolerance");
+                continue;
+              }
+            }
             failPlacement("TCP guiding blocked by the warehouse costmap: " + reason);
             return;
           }

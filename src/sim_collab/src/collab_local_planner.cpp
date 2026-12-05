@@ -888,16 +888,27 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       }
       return true;
     };
-    // Keep the normal route when even a simple checked straight transit to
-    // this station has room. A detour is only for obstructed approaches.
+    // Ordinary station requests leave a clear straight transit to move_base.
+    // A surveyed berth may ask to execute that verified transit explicitly.
     const double direct_dx = g.x - p.x, direct_dy = g.y - p.y;
     double direct_margin = 0.15;
     const double direct_yaw = std::atan2(direct_dy, direct_dx);
-    if (std::hypot(direct_dx, direct_dy) < 0.08 ||
-        (checkedTurn(collision, p.x, p.y, yaw, normalized(direct_yaw-yaw), direct_margin) &&
-         direct_margin >= stop_margin && line(p.x, p.y, direct_yaw, direct_dx, direct_dy, direct_margin) &&
-         checkedTurn(collision, g.x, g.y, direct_yaw, normalized(goal_yaw-direct_yaw), direct_margin) &&
-         direct_margin >= stop_margin)) return true;
+    if (std::hypot(direct_dx, direct_dy) < 0.08) return true;
+    if (checkedTurn(collision, p.x, p.y, yaw, normalized(direct_yaw-yaw), direct_margin) &&
+        direct_margin >= stop_margin && line(p.x, p.y, direct_yaw, direct_dx, direct_dy, direct_margin) &&
+        checkedTurn(collision, g.x, g.y, direct_yaw, normalized(goal_yaw-direct_yaw), direct_margin) &&
+        direct_margin >= stop_margin) {
+      if (request.tolerance == 1.0) {
+        auto& path = response.plan;
+        path.header.frame_id = robot.header.frame_id;
+        path.header.stamp = ros::Time::now();
+        path.poses.push_back(localPose(path.header, p.x, p.y, p.z, direct_yaw));
+        path.poses.push_back(localPose(path.header, g.x, g.y, p.z, direct_yaw));
+        path.poses.push_back(localPose(path.header, g.x, g.y, p.z, goal_yaw));
+        ROS_INFO("Parking transit with arrival turn, surveyed clearance %.3f m", direct_margin);
+      }
+      return true;
+    }
     double score = std::numeric_limits<double>::infinity();
     double best_x = 0, best_y = 0, best_first = 0, best_second = 0, best_margin = 0;
     for (int step = -27; step <= 27; ++step) {
