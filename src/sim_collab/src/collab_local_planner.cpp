@@ -871,7 +871,10 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     const auto& g = request.goal.pose.position;
     const double yaw = tf2::getYaw(request.start.pose.orientation);
     const double goal_yaw = tf2::getYaw(request.goal.pose.orientation);
-    if (std::hypot(g.x - p.x, g.y - p.y) > 0.80) return true;
+    constexpr double max_leg = 0.80;
+    const bool explicit_transit = request.tolerance == 1.0;
+    const double max_transit = explicit_transit ? 1.20 : max_leg;
+    if (std::hypot(g.x - p.x, g.y - p.y) > max_transit) return true;
     constexpr double reach = 0.42;
     const CollisionSnapshot collision(costmap_, std::min(p.x - reach, g.x),
         std::min(p.y - reach, g.y), std::max(p.x + reach, g.x), std::max(p.y + reach, g.y));
@@ -888,8 +891,18 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
       }
       return true;
     };
+    const auto append_transit = [&](nav_msgs::Path& path, double from_x, double from_y,
+                                    double heading) {
+      // Keep the same heading through the extra stop. Both commands stay
+      // within the live checked-forward service's 0.80 m segment limit.
+      if (std::hypot(g.x - from_x, g.y - from_y) > max_leg) {
+        path.poses.push_back(localPose(path.header, (from_x + g.x) / 2,
+                                       (from_y + g.y) / 2, p.z, heading));
+      }
+      path.poses.push_back(localPose(path.header, g.x, g.y, p.z, heading));
+      path.poses.push_back(localPose(path.header, g.x, g.y, p.z, goal_yaw));
+    };
     // Ordinary station requests leave a clear straight transit to move_base.
-    // A surveyed berth may ask to execute that verified transit explicitly.
     const double direct_dx = g.x - p.x, direct_dy = g.y - p.y;
     double direct_margin = 0.15;
     const double direct_yaw = std::atan2(direct_dy, direct_dx);
@@ -898,13 +911,12 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         direct_margin >= stop_margin && line(p.x, p.y, direct_yaw, direct_dx, direct_dy, direct_margin) &&
         checkedTurn(collision, g.x, g.y, direct_yaw, normalized(goal_yaw-direct_yaw), direct_margin) &&
         direct_margin >= stop_margin) {
-      if (request.tolerance == 1.0) {
+      if (explicit_transit) {
         auto& path = response.plan;
         path.header.frame_id = robot.header.frame_id;
         path.header.stamp = ros::Time::now();
         path.poses.push_back(localPose(path.header, p.x, p.y, p.z, direct_yaw));
-        path.poses.push_back(localPose(path.header, g.x, g.y, p.z, direct_yaw));
-        path.poses.push_back(localPose(path.header, g.x, g.y, p.z, goal_yaw));
+        append_transit(path, p.x, p.y, direct_yaw);
         ROS_INFO("Parking transit with arrival turn, surveyed clearance %.3f m", direct_margin);
       }
       return true;
@@ -921,7 +933,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
         const double dx = length * std::cos(first), dy = length * std::sin(first);
         const double x = p.x + dx, y = p.y + dy;
         const double gx = g.x - x, gy = g.y - y, second_length = std::hypot(gx, gy);
-        if (second_length < 0.08 || second_length > 0.80) continue;
+        if (second_length < 0.08 || second_length > max_transit) continue;
         double first_margin = turn_margin;
         if (!line(p.x, p.y, first, dx, dy, first_margin)) continue;
         const double bearing = std::atan2(gy, gx);
@@ -946,8 +958,7 @@ class CollabLocalPlanner : public nav_core::BaseLocalPlanner {
     path.header.frame_id = robot.header.frame_id;
     path.header.stamp = ros::Time::now();
     path.poses.push_back(localPose(path.header, best_x, best_y, p.z, best_first));
-    path.poses.push_back(localPose(path.header, g.x, g.y, p.z, best_second));
-    path.poses.push_back(localPose(path.header, g.x, g.y, p.z, goal_yaw));
+    append_transit(path, best_x, best_y, best_second);
     ROS_INFO("Parking detour via (%.3f, %.3f), headings %.3f / %.3f, surveyed clearance %.3f m",
              best_x, best_y, best_first, best_second, best_margin);
     return true;

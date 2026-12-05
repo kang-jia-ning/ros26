@@ -3285,8 +3285,21 @@ class SimCollab {
     return false;
   }
 
+  bool planWarehouseDetour(const Pose6& start, const Pose6& station,
+                           bool explicit_transit, nav_msgs::GetPlan& query) {
+    query.request.start = recoveryPoseMessage(start);
+    query.request.goal = recoveryPoseMessage(station);
+    query.request.tolerance = explicit_transit ? 1.0 : 0.0;
+    if (!parking_detour_.call(query)) return false;
+    const auto& path = query.response.plan.poses;
+    return (path.size() == 3 || (explicit_transit && path.size() == 4)) &&
+        std::all_of(path.begin(), path.end(), [](const geometry_msgs::PoseStamped& waypoint) {
+          return waypoint.header.frame_id == "map";
+        });
+  }
+
   bool tryWarehouseDetour(const Pose6& station, const std::string& label,
-                          bool accept_straight_transit = false) {
+                          bool explicit_transit = false) {
     // A global plan can exist while its first local chord has no checked
     // control. If a fresh local map has a complete checked detour, execute its
     // individually revalidated forward segments; never relax clearance.
@@ -3297,13 +3310,9 @@ class SimCollab {
     const Pose6 start = poseOf(robot_);
     if (!validRecoveryPose(start) || graspState() != "GRASPING") return false;
     nav_msgs::GetPlan query;
-    query.request.start = recoveryPoseMessage(start);
-    query.request.goal = recoveryPoseMessage(station);
-    query.request.tolerance = accept_straight_transit ? 1.0 : 0.0;
-    if (!parking_detour_.call(query) || query.response.plan.poses.size() != 3) return false;
+    if (!planWarehouseDetour(start, station, explicit_transit, query)) return false;
     status(label + ": executing collision-checked local detour");
     for (const auto& waypoint : query.response.plan.poses) {
-      if (waypoint.header.frame_id != "map") return false;
       Pose6 target;
       target.x = waypoint.pose.position.x;
       target.y = waypoint.pose.position.y;
@@ -3323,7 +3332,11 @@ class SimCollab {
     return parking_approach_.call(query);
   }
 
-  bool approachWarehouseParking(const Pose6& candidate, bool surveyed_berth_without_turn) {
+  bool approachWarehouseParking(const Pose6& candidate, bool surveyed_berth_without_turn,
+                                 bool prefer_checked_detour) {
+    if (prefer_checked_detour && tryWarehouseDetour(candidate, "warehouse berth detour from staging", true)) {
+      return true;
+    }
     // J11: try the cheap checked dock first. Planner legs inside cone pockets
     // burn the 210 s standoff budget on 10 s zero-motion vetoes (f61di12/13);
     // the dock either arrives aligned in a few seconds or refuses in ~0.1 s.
@@ -3334,7 +3347,8 @@ class SimCollab {
     // The approach service requires dock-side survey arcs, even when a full
     // pre-entry survey has already covered the bay. In that case, also ask
     // the checked local planner to route to the aligned berth itself.
-    if (surveyed_berth_without_turn && tryWarehouseDetour(candidate, "warehouse berth detour", true)) {
+    if (!prefer_checked_detour && surveyed_berth_without_turn &&
+        tryWarehouseDetour(candidate, "warehouse berth detour", true)) {
       return true;
     }
     nav_msgs::GetPlan query;
@@ -3402,7 +3416,7 @@ class SimCollab {
       const Pose6 jam = poseOf(robot_);
       if (jam.ok && checkedRepositionForTurn(jam, "warehouse berth reposition", nullptr, 32) &&
           (finishWarehouseApproach(candidate, "warehouse park spot: checked dock after berth reposition") ||
-           (surveyed_berth_without_turn &&
+           ((surveyed_berth_without_turn || prefer_checked_detour) &&
             tryWarehouseDetour(candidate, "warehouse berth detour after reposition", true)))) {
         status("warehouse park spot: reached with checked dock after berth reposition");
         return true;
@@ -3460,11 +3474,14 @@ class SimCollab {
     // f61di12-14 burned the 210 s budget from a staging pose whose every
     // berth line crosses cone_14. Back out with the checked escape until at
     // least one candidate offers a checked turn + line from here.
+    bool prefer_checked_detour = false;
     for (int staging_try = 0; staging_try < 3; ++staging_try) {
       const Pose6 here = poseOf(robot_);
       if (!here.ok) break;
       bool any_line = false;
-      for (const auto& approach : approaches) {
+      std::vector<std::pair<decltype(approaches.begin()), Pose6>> guarded_berths;
+      for (auto it = approaches.begin(); it != approaches.end(); ++it) {
+        const auto& approach = *it;
         const double yaw = wrapAngle(house.yaw + approach[0]);
         const double c = std::cos(yaw), s = std::sin(yaw);
         const double x = house.area_x - approach[1] * c;
@@ -3498,8 +3515,22 @@ class SimCollab {
         turned.yaw = yaw;
         if (checkForwardSegment(here, turned, false) &&
             checkForwardSegment(turned, berth, true)) { any_line = true; break; }
+        if (covered) guarded_berths.emplace_back(it, berth);
       }
       if (any_line) break;
+      // An aligned transit can reach a berth that rejects a turn followed by
+      // a line at the final berth heading. Use the current staging pose while
+      // it still admits the entrance turn.
+      for (const auto& guarded : guarded_berths) {
+        nav_msgs::GetPlan query;
+        if (!planWarehouseDetour(here, guarded.second, true, query)) continue;
+        const auto approach = guarded.first;
+        std::rotate(approaches.begin(), approach, approach + 1);
+        prefer_checked_detour = true;
+        status("warehouse berth staging: found a checked detour before repositioning");
+        break;
+      }
+      if (prefer_checked_detour) break;
       status("warehouse berth staging: no guarded berth line from this pose; directed checked escape upstream-left");
       geometry_msgs::Point staging_goal;
       staging_goal.x = house.area_x - 0.55;
@@ -3511,7 +3542,7 @@ class SimCollab {
     const auto search_deadline = ros::WallTime::now() + ros::WallDuration(210.0);
     // On the sign normal, try a directly navigable berth before an upstream
     // detour to a wider radius. Only reorder; recheck every guard on arrival.
-    for (auto it = approaches.begin(); it != approaches.end(); ++it) {
+    for (auto it = approaches.begin(); !prefer_checked_detour && it != approaches.end(); ++it) {
       if ((*it)[0] != 0.0) continue;
       const double radius = (*it)[1], c = std::cos(house.yaw), s = std::sin(house.yaw);
       Pose6 berth;
@@ -3609,7 +3640,8 @@ class SimCollab {
                distance, approach[0] * 180.0 / PI, use_staging ? "yes" : "no",
                dock_turn_clear ? "yes" : "no", berth_covered ? "yes" : "no");
       const bool reached = use_staging ? approachWarehouseParking(
-          candidate, parking_area_surveyed && berth_covered && !dock_turn_clear) :
+          candidate, parking_area_surveyed && berth_covered && !dock_turn_clear,
+          prefer_checked_detour && &approach == &approaches.front()) :
           (canPlanTo(x, y, yaw) && moveBaseTo(x, y, yaw, "warehouse park spot", 75.0));
       if (!reached) {
         ROS_INFO("warehouse berth r=%.2f angle=%.1f: checked arrival failed, staged=%s",
