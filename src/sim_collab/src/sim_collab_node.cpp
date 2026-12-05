@@ -4003,29 +4003,43 @@ class SimCollab {
 
   // ---------------- main flow ----------------
   bool choosePlacementGuideTarget(const Pose6& base, const geometry_msgs::Point& tcp,
-                                  const Warehouse& house, geometry_msgs::Point& target) {
+                                  const Warehouse& house,
+                                  const std::vector<geometry_msgs::Point>& tried,
+                                  geometry_msgs::Point& target) {
     // Leave 10 mm within the existing 50 mm measured alignment tolerance.
     constexpr double target_offset = 0.040;
     const double c = std::cos(base.yaw), s = std::sin(base.yaw);
-    double shortest = std::numeric_limits<double>::infinity();
-    for (int i = 0; i < 16; ++i) {
-      const double angle = base.yaw + i * PI / 8.0;
-      const double x = house.area_x + target_offset * std::cos(angle);
-      const double y = house.area_y + target_offset * std::sin(angle);
-      const double dx = x - tcp.x, dy = y - tcp.y;
-      const double distance = std::hypot(dx, dy);
-      if (distance >= shortest || c * dx + s * dy < 0.0 ||
-          !clearBaseMotion(base, dx, dy, &tcp)) continue;
-      Pose6 predicted_drop = base;
-      predicted_drop.x += dx;
-      predicted_drop.y += dy;
-      WarehouseDeparture departure;
-      if (!findWarehouseDeparture(predicted_drop, house, departure)) continue;
-      target.x = x;
-      target.y = y;
-      shortest = distance;
+    // Prefer extra clearance for tracking error and small shifts in laser
+    // returns. Retain the original reserve when no better route is available.
+    for (double extra_clearance : {0.008, 0.0}) {
+      double shortest = std::numeric_limits<double>::infinity();
+      for (int i = 0; i < 16; ++i) {
+        const double angle = base.yaw + i * PI / 8.0;
+        const double x = house.area_x + target_offset * std::cos(angle);
+        const double y = house.area_y + target_offset * std::sin(angle);
+        const double dx = x - tcp.x, dy = y - tcp.y;
+        const double distance = std::hypot(dx, dy);
+        if (distance >= shortest || c * dx + s * dy < 0.0 ||
+            std::any_of(tried.begin(), tried.end(), [&](const geometry_msgs::Point& previous) {
+              return std::hypot(x - previous.x, y - previous.y) < 0.008;
+            }) ||
+            !clearBaseMotion(base, dx, dy, &tcp, nullptr, extra_clearance)) continue;
+        Pose6 predicted_drop = base;
+        predicted_drop.x += dx;
+        predicted_drop.y += dy;
+        WarehouseDeparture departure;
+        if (!findWarehouseDeparture(predicted_drop, house, departure)) continue;
+        target.x = x;
+        target.y = y;
+        shortest = distance;
+      }
+      if (std::isfinite(shortest)) {
+        ROS_INFO("TCP guide aim (%.4f, %.4f): full sweep with %.0f mm preferred extra clearance",
+                 target.x, target.y, extra_clearance * 1000.0);
+        return true;
+      }
     }
-    return std::isfinite(shortest);
+    return false;
   }
 
   void run(std::string category) {
@@ -4210,10 +4224,24 @@ class SimCollab {
         ros::Rate gr2(10.0);
         const ros::Time deadline = ros::Time::now() + ros::Duration(18.0);
         bool aligned = false;
-        bool redirected = false;
+        bool centre_checked = false;
+        std::vector<geometry_msgs::Point> tried_aims;
         geometry_msgs::Point guide_target;
         guide_target.x = house.area_x;
         guide_target.y = house.area_y;
+        const auto redirect = [&]() {
+          constexpr std::size_t max_alternate_aims = 2;
+          if (tried_aims.size() >= max_alternate_aims || !waitForStoppedBase() ||
+              !waitForLocalCostmap(3.0, ros::Time::now())) return false;
+          const Pose6 stopped = poseOf(robot_);
+          geometry_msgs::Point measured_tcp;
+          if (!validRecoveryPose(stopped) || graspState() != "GRASPING" ||
+              !linkPose(robot_ + "::tcp_link", measured_tcp) ||
+              !choosePlacementGuideTarget(stopped, measured_tcp, house, tried_aims, guide_target)) return false;
+          tried_aims.push_back(guide_target);
+          status("TCP guiding: using a checked aim within the slot alignment tolerance");
+          return true;
+        };
         while (ros::ok() && ros::Time::now() < deadline) {
           Pose6 b = poseOf(robot_);
           geometry_msgs::Point tp;
@@ -4222,8 +4250,23 @@ class SimCollab {
             continue;
           }
           if (std::hypot(house.area_x - tp.x, house.area_y - tp.y) < 0.05) {
-            aligned = true;
-            break;
+            if (!waitForStoppedBase()) break;
+            if (linkPose(robot_ + "::tcp_link", tp) &&
+                std::hypot(house.area_x - tp.x, house.area_y - tp.y) < 0.05) {
+              aligned = true;
+              break;
+            }
+            continue;
+          }
+          // The TCP's measured offset becomes available after unfolding. Check
+          // the full centre approach while there is room to pick a wider route.
+          if (!centre_checked && freshLocalCostmap()) {
+            centre_checked = true;
+            if (!clearBaseMotion(b, house.area_x - tp.x, house.area_y - tp.y, &tp)) {
+              redirect();
+              // Re-read the pose after stopping, including when no alternate clears.
+              continue;
+            }
           }
           const double ex = guide_target.x - tp.x, ey = guide_target.y - tp.y;
           const double vmax = std::hypot(ex, ey) > 0.15 ? 0.08 : 0.03;
@@ -4231,7 +4274,7 @@ class SimCollab {
           const double forward = c * ex + s * ey, lateral = -s * ex + c * ey;
           // Follow the checked straight line to the alternate aim even when a
           // velocity component saturates. Keep the original centre servo.
-          const double gain = redirected ? std::min(0.8, vmax / std::hypot(ex, ey)) : 0.8;
+          const double gain = tried_aims.empty() ? 0.8 : std::min(0.8, vmax / std::hypot(ex, ey));
           geometry_msgs::Twist tw;
           tw.linear.x = clampv(gain * forward, 0.0, vmax);
           tw.linear.y = clampv(gain * lateral, -vmax, vmax);
@@ -4241,24 +4284,14 @@ class SimCollab {
           if (!clearBaseMotion(b, sx, sy, &tp, &reason)) {
             stopBase();
             if (!freshLocalCostmap() && waitForLocalCostmap(2.0)) continue;
-            if (!redirected && waitForStoppedBase() && waitForLocalCostmap(3.0, ros::Time::now())) {
-              const Pose6 stopped = poseOf(robot_);
-              geometry_msgs::Point measured_tcp;
-              if (validRecoveryPose(stopped) && graspState() == "GRASPING" &&
-                  linkPose(robot_ + "::tcp_link", measured_tcp) &&
-                  choosePlacementGuideTarget(stopped, measured_tcp, house, guide_target)) {
-                redirected = true;
-                status("TCP guiding: using a checked aim within the slot alignment tolerance");
-                continue;
-              }
-            }
+            if (redirect()) continue;
             failPlacement("TCP guiding blocked by the warehouse costmap: " + reason);
             return;
           }
           cmd_pub_.publish(tw);
           gr2.sleep();
         }
-        if (!aligned || !waitForStoppedBase()) {
+        if (!aligned) {
           stopBase();
           failPlacement("TCP guiding did not reach a clear, settled placement pose");
           return;
