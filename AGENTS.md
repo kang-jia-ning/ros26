@@ -26,7 +26,7 @@ ssh gazebo-vm "bash 脚本"     # 长脚本用 base64 传输：见下
 ```
 
 - 用户 `ucar`，免密公钥已配置，无需输入密码
-- **Windows 上没有 sshpass**；需要 sudo 的命令用：`echo '<REDACTED>' | sudo -S 命令`
+- **Windows 上没有 sshpass**；需要 sudo 的命令用：`echo '<sudo 密码>' | sudo -S 命令`
 - SSH 会话没有 ROS 环境，远程命令开头必须先 source：
 
 ```bash
