@@ -28,13 +28,22 @@ __核心场景__：智慧工厂配送。操作员说的是品类（食品），�
 
 ## 2. 效果展示
 
-> 📷 **仿真截图待补。** 仓库目前没有 Gazebo / RViz 截图。截图需要在虚拟机桌面登录后运行仿真获取，这里__不放示意图冒充__，补齐方法见 [`docs/images/README.md`](docs/images/README.md)。
->
-> | 计划文件名 | 内容 |
-> | --- | --- |
-> | `docs/images/gazebo-overview.png` | Gazebo 中的厂区迷宫、随机锥桶与 car3 机器人 |
-> | `docs/images/rviz-navigation.png` | RViz：导航地图、全局 / 局部路径、代价地图与相机图像面板 |
-> | `docs/images/task-sequence.png` | 一次完整任务的抓取、搬运、放置过程 |
+以下都是虚拟机桌面上真实运行的画面：`bash tools/start_all.sh --text` 启动，再用 `rostopic pub` 触发「小车 把 食品 送到 仓库」。场地每局随机，图片取自三次独立运行，所以各图里的锥桶位置并不相同；取图方法见 [`docs/images/README.md`](docs/images/README.md)。
+
+![Gazebo 全景](docs/images/gazebo-overview.png)
+
+> Gazebo 中的厂区：外圈围墙、内部隔墙、每局随机摆放的 10 个锥桶、三个蓝色分区框，以及停在起点工位里的 car3。
+
+一次完整任务的四个时刻：
+
+| ① 伸手抓取 | ② 夹起搬运 | ③ 放入仓库 | ④ 放置完成 |
+| :---: | :---: | :---: | :---: |
+| ![伸手抓取](docs/images/gazebo-grasp.png) | ![夹起搬运](docs/images/gazebo-carry.png) | ![放入仓库](docs/images/gazebo-place.png) | ![放置完成](docs/images/gazebo-done.png) |
+| 取货相机认出「食品物块」，机械臂伸向物块 | 夹爪夹住物块并举起，随后导航前往仓库 | 在目标车间前停稳，机械臂把物块送进蓝框 | 物块停在「食品加工车间」蓝框内，机械臂收回 |
+
+![RViz 调试界面](docs/images/rviz-navigation.png)
+
+> RViz（配置文件 `car3_nav.rviz`）。中间是导航地图：深色为墙体，橙色为激光点，绿色为全局路径，红色箭头是导航目标，粉色和青色的带是代价地图。右侧是相机画面：机械臂相机里正夹着物块；下面两块是「最近一次识别成功」的帧——取货识别结果里的物块、仓库识别结果里框出的「食品」标牌。
 
 仓库里已有的真实素材——物块标签和仓库标牌的贴图，视觉节点识别的就是它们：
 
@@ -236,7 +245,7 @@ bash tools/start_all.sh            # Gazebo + RViz + 离线语音识别
 # bash tools/start_all.sh --text   # 没有麦克风时：不启用语音识别，用文字触发
 ```
 
-等待约 90 秒，启动终端出现「__仿真就绪，语音任务入口已接通__」后触发任务：
+启动脚本提示约 90 秒后就绪，实际以终端出现「__仿真就绪，语音任务入口已接通__」为准（虚拟机桌面上开着 Gazebo 和 RViz 实测约 12 秒）。这句话是语音入口确认 Gazebo 模型、关节控制器、move_base 和 `map → base_link` 变换都可用之后才打印的。看到它以后触发任务：
 
 ```bash
 #    语音：对麦克风说「小车，把食品送到仓库」
@@ -245,7 +254,7 @@ source /opt/ros/noetic/setup.bash; source ~/gazebo_ws/devel/setup.bash
 rostopic pub -1 /question std_msgs/String "data: '小车 把 食品 送到 仓库'"
 ```
 
-任务结束时 `/sim_collab/done` 输出 `OK|Food|食品区`，终端播报「仿真任务已完成，已将Food放入食品区」。一轮通常需要 4 – 6 分钟。
+任务结束时 `/sim_collab/done` 输出 `OK|Food|食品区`，终端播报「仿真任务已完成，已将Food放入食品区」。验收记录里一轮 260 – 350 s 墙钟（第 12.1 节）；开着 Gazebo 和 RViz 的桌面环境更慢，整理本仓库时实测 6 – 8 分钟（见第 12.4 节）。
 
 `tools/start_all.sh` 的其他用法：
 
@@ -423,7 +432,7 @@ ros26/
 ├── tools/
 │   ├── start_all.sh                   # 一键启动（默认入口）
 │   └── entrance_acceptance/           # 验收工具链：单局 / 批次运行、接触审计、汇总
-├── docs/images/                       # README 配图（截图待补，见其中 README）
+├── docs/images/                       # README 配图：6 张真实运行截图（说明见其中 README）
 ├── src/
 │   ├── car3/                          # 机器人模型与场地
 │   │   ├── urdf/car3.urdf             # 底盘 + 5 轴臂 + 平行夹爪 + 传感器 + Gazebo 插件
@@ -530,7 +539,7 @@ ros26/
 
 ## 12. 实测数据与验证结果
 
-全部数字来自 `REPORT.md`，未作改写。
+第 12.1 – 12.3 节的数字全部来自 `REPORT.md`，未作改写；第 12.4 节是整理本仓库时重新运行得到的。
 
 ### 12.1 v73 最终随机验收（9/9）
 
@@ -570,7 +579,23 @@ __9/9 通过__，全部零接触、零卡死、零横移兜底，速率 0.44 –
 
 口径说明：正式任务是__一轮一个品类__；v65 的三品类连跑属于能力上限验证，不计入正式通过率。
 
-### 12.4 已知限制
+### 12.4 图形界面下重新运行（整理仓库时实测）
+
+整理本仓库时，在虚拟机桌面（VMware 中的 Ubuntu 20.04，Gazebo 和 RViz 都开着）按第 7 节的步骤重新跑了三轮：每轮都用 `bash tools/start_all.sh --text` 重新启动，等出现「仿真就绪」后用 `rostopic pub` 下同一个 Food 订单，三轮全部通过。
+
+| 轮次 | 结果 | 物块落点偏移 | 任务用时（仿真 / 墙钟） | 仿真 / 墙钟 |
+| --- | --- | ---: | --- | ---: |
+| 1 | `OK\|Food\|食品区` | 34 mm | 152 s / 421 s | 0.36 |
+| 2 | `OK\|Food\|食品区` | 66 mm | 140 s / 374 s | 0.37 |
+| 3 | `OK\|Food\|食品区` | 34 mm | 186 s / 486 s | 0.38 |
+
+口径说明：
+
+- __落点偏移__按 Gazebo 真值坐标计算，是物块中心到「食品加工车间」蓝框中心 (1.0, −2.98) 的距离，和第 12.1 节验收脚本给出的落点误差不是同一个量，不要直接比较。
+- __任务用时__从语音入口收到 `/question` 算起，到 `/sim_collab/done` 发布为止。三轮的实时率（0.36 – 0.38）都低于第 12.1 节的 0.44 – 0.59，墙钟用时也更长：图形界面占用了 CPU，截图时还在反复调用系统截图。
+- 三轮布局各自随机，样本很少，只能说明__默认启动入口在图形界面下能跑通__，不构成通过率结论。第 2 节的截图取自这三轮。
+
+### 12.5 已知限制
 
 - __地图偏移__：`scene.pgm` 与 `navigation_world.pgm` 的墙体位置相差约 0.225 m，全局占用差异 13.2%。两者分别用于碰撞检查和导航，是若干边界案例的共同背景；因为属于受保护地图文件，未改动。
 - __极窄缝__：生成器的 `CONE_MIN_DIST=0.62` 允许出现「合法但极窄」的布局。v71 第 9 个 run 两个锥桶间距只有 0.651 m，而车体斜穿需要 0.619 m，余量 3 cm，任何姿态误差都会卡住。
@@ -590,6 +615,9 @@ pkill -9 -f 'gzserver\|rosmaster\|sim_collab_node\|roslaunch'
 
 __任务一直卡在取货阶段，日志反复出现 `no fresh synchronized pickup RGB-D frame`__
 Xorg 没有运行（虚拟机停在登录界面），Gazebo 的相机插件加载不出来。在 VMware 窗口登录 Ubuntu 桌面即可恢复；`tools/start_all.sh` 会在启动前检查并拒绝启动。
+
+__RViz 一启动就弹出「ROS Noetic goes end-of-life」对话框__
+ROS Noetic 已于 2025 年 5 月停止维护，RViz 每次启动都会提示一次，关掉即可，不影响运行。不想再看到，就在启动前执行 `export DISABLE_ROS1_EOL_WARNINGS=1`。Gazebo 顶部的「This version of Gazebo reaches end-of-life in January 2025」是同类提示。
 
 __没有麦克风__
 用文字模式启动（`bash tools/start_all.sh --text`），再用第 8.2 节的 `rostopic pub` 触发。
@@ -616,7 +644,7 @@ __脚本里 `source /opt/ros/noetic/setup.bash` 报「未绑定的变量」__
 `set -u` 与 ROS 的 `setup.bash` 冲突。用 bash 执行脚本，并去掉 `-u`（可用 `set -eo pipefail`）。
 
 __仿真变得很慢__
-先算一下 `task_sim_s / task_wall_s`。低于 0.20 说明主机资源被抢占（其他实例、接触观察器占满多核、图形会话缺失），这时的失败__不能__当代码回归来定位。
+先算一下 `task_sim_s / task_wall_s`。低于 0.20 说明主机资源被抢占（其他实例、接触观察器占满多核、图形会话缺失），这时的失败__不能__当代码回归来定位。另外，开着 Gazebo 和 RViz 时实时率本来就会低一些（虚拟机里约 0.36 – 0.38，见第 12.4 节），属于正常。
 
 __跑通一次就算完成了吗__
 不算。场地每局随机，必须多局验收，并且保留失败记录。
@@ -644,7 +672,7 @@ src/sim_collab/maps/navigation_world.*       src/sim_collab/scripts/voice_*.py
 ```bash
 source /opt/ros/noetic/setup.bash; source ~/gazebo_ws/devel/setup.bash
 
-rostopic hz /scan                      # 约 10 Hz，720 线大多数距离 > 1 m
+rostopic hz /scan                      # 约 15 Hz（URDF 里 update_rate 为 15），720 线大多数距离 > 1 m
 rosrun tf tf_echo map base_link        # 应与 Gazebo 真值一致
 rostopic echo -n1 /cmd_vel             # 任务中不应恒定
 rosservice call /gazebo/get_model_state "{model_name: 'cube_0', relative_entity_name: 'world'}"
